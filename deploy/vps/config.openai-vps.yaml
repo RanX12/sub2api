@@ -214,6 +214,21 @@ gateway:
 log:
   level: "info"
   format: "json"
+  caller: false
+  # Single-sink logging to stdout -> systemd-journald (capped via /etc/systemd/journald.conf.d/99-limit.conf)
+  # Disable duplicate rotating file output to protect small VPS disks.
+  output:
+    to_stdout: true
+    to_file: false
+  rotation:
+    max_size_mb: 10
+    max_backups: 2
+    max_age_days: 3
+    compress: true
+  sampling:
+    enabled: true
+    initial: 50
+    thereafter: 100
 
 token_refresh:
   enabled: true
