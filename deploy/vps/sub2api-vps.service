@@ -32,6 +32,7 @@ ReadWritePaths=/opt/sub2api /etc/sub2api /var/log/sub2api
 
 # Runtime tuning for low-memory VPS
 Environment=GIN_MODE=release
+Environment=DATA_DIR=/etc/sub2api
 Environment=CONFIG_FILE=/etc/sub2api/config.yaml
 Environment=SERVER_HOST=127.0.0.1
 Environment=SERVER_PORT=18080
