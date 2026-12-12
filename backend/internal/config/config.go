@@ -2859,8 +2859,8 @@ func setDefaults() {
 	viper.SetDefault("token_refresh.refresh_before_expiry_hours", 0.5) // 提前30分钟刷新（适配Google 1小时token）
 	viper.SetDefault("token_refresh.anthropic_refresh_before_expiry_hours", 0.0)
 	viper.SetDefault("token_refresh.min_refresh_interval_minutes", 0)
-	viper.SetDefault("token_refresh.max_retries", 3)                   // 最多重试3次
-	viper.SetDefault("token_refresh.retry_backoff_seconds", 2)         // 重试退避基础2秒
+	viper.SetDefault("token_refresh.max_retries", 3)           // 最多重试3次
+	viper.SetDefault("token_refresh.retry_backoff_seconds", 2) // 重试退避基础2秒
 	viper.SetDefault("token_refresh.candidate_page_size", 200)
 	viper.SetDefault("token_refresh.provider_concurrency", 4)
 	viper.SetDefault("token_refresh.provider_qps", 2)

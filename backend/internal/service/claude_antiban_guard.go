@@ -269,10 +269,7 @@ func isHTTPSProxyProtocol(protocol string) bool {
 }
 
 func isClaudeOAuthStrictProxyEnabledForConfig(cfg *config.Config) bool {
-	if cfg != nil && cfg.Gateway.ClaudeOAuthStrictProxy {
-		return true
-	}
-	return false
+	return cfg != nil && cfg.Gateway.ClaudeOAuthStrictProxy
 }
 
 // isClaudeOAuthBlockedByStrictProxy returns true when strict-proxy mode is active

@@ -66,10 +66,7 @@ func hasActiveUnexpiredProxy(account *Account, now time.Time) bool {
 }
 
 func isOpenAIOAuthStrictProxyEnabledForConfig(cfg *config.Config) bool {
-	if cfg != nil && cfg.Gateway.OpenAIOAuthStrictProxy {
-		return true
-	}
-	return false
+	return cfg != nil && cfg.Gateway.OpenAIOAuthStrictProxy
 }
 
 // isOpenAIOAuthBlockedByStrictProxy returns true when strict-proxy mode is enabled

@@ -205,7 +205,9 @@ func TestApplyClaudeOAuthSafeDefaultsForCreate(t *testing.T) {
 	require.Equal(t, 2, extra["max_sessions"])
 	require.Equal(t, 12, extra["base_rpm"])
 	require.Equal(t, true, extra[claudeFPExtraLocked])
-	require.True(t, claudeHexDeviceIDRe.MatchString(extra[claudeFPExtraUserID].(string)))
+	deviceID, ok := extra[claudeFPExtraUserID].(string)
+	require.True(t, ok)
+	require.True(t, claudeHexDeviceIDRe.MatchString(deviceID))
 	require.NotEmpty(t, extra[claudeFPExtraOS])
 	require.NotEmpty(t, extra[claudeFPExtraArch])
 }
@@ -412,7 +414,8 @@ func TestClaudeRiskGuard_GraduatedCoolingAndTestPayload(t *testing.T) {
 	payload, ua, err := buildClaudeAccountTestPayload(acc, fp, "claude-sonnet-4-6")
 	require.NoError(t, err)
 	require.Contains(t, ua, "claude-cli/")
-	meta := payload["metadata"].(map[string]string)
+	meta, ok := payload["metadata"].(map[string]string)
+	require.True(t, ok)
 	parsedUID := ParseMetadataUserID(meta["user_id"])
 	require.NotNil(t, parsedUID)
 	require.Equal(t, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", parsedUID.DeviceID)
@@ -499,4 +502,3 @@ func TestClaudePreExistingAccountDeterministicDeviceIDFallback(t *testing.T) {
 	require.Equal(t, fp1.StainlessOS, fp2.StainlessOS)
 	require.Equal(t, fp1.StainlessArch, fp2.StainlessArch)
 }
-

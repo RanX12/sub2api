@@ -1888,7 +1888,7 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 		proxyURL = account.Proxy.URL()
 	}
 	if IsClaudeOAuthStrictProxyEnabled() && account.IsAnthropicOAuthOrSetupToken() && proxyURL == "" {
-		return nil, fmt.Errorf("Claude OAuth account has no active proxy; refusing direct VPS usage fetch")
+		return nil, fmt.Errorf("claude oauth account has no active proxy; refusing direct VPS usage fetch")
 	}
 
 	// 构建完整的选项
