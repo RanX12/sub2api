@@ -19,7 +19,19 @@ import (
 // openAIOAuthStrictProxyFlag publishes the process-level strict-proxy policy for
 // code paths that do not directly receive *config.Config (e.g. proxy expiry sweep
 // and OAuth token refresh service). Defaults to false to keep upstream behavior intact.
-var openAIOAuthStrictProxyFlag atomic.Bool
+var (
+	openAIOAuthStrictProxyFlag atomic.Bool
+	openAIOAuthTLSDefaultFlag  atomic.Bool
+)
+
+// PublishOpenAIAntiDowngradeFlags publishes process-level OpenAI anti-risk flags from config.
+func PublishOpenAIAntiDowngradeFlags(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	openAIOAuthStrictProxyFlag.Store(cfg.Gateway.OpenAIOAuthStrictProxy)
+	openAIOAuthTLSDefaultFlag.Store(cfg.Gateway.OpenAIOAuthTLSFingerprintEnabled)
+}
 
 // SetOpenAIOAuthStrictProxyEnabled sets the process-level strict-proxy flag for OpenAI OAuth accounts.
 func SetOpenAIOAuthStrictProxyEnabled(enabled bool) {
@@ -29,6 +41,11 @@ func SetOpenAIOAuthStrictProxyEnabled(enabled bool) {
 // IsOpenAIOAuthStrictProxyEnabled reports whether OpenAI OAuth strict-proxy mode is active.
 func IsOpenAIOAuthStrictProxyEnabled() bool {
 	return openAIOAuthStrictProxyFlag.Load()
+}
+
+// IsOpenAIOAuthTLSDefaultEnabled reports whether OpenAI OAuth uTLS fingerprinting is enabled by default.
+func IsOpenAIOAuthTLSDefaultEnabled() bool {
+	return openAIOAuthTLSDefaultFlag.Load()
 }
 
 func isOpenAIOAuthGuardedAccount(platform, accountType string, isShadow bool) bool {
@@ -56,7 +73,8 @@ func isOpenAIOAuthStrictProxyEnabledForConfig(cfg *config.Config) bool {
 }
 
 // isOpenAIOAuthBlockedByStrictProxy returns true when strict-proxy mode is enabled
-// and this OpenAI OAuth/SetupToken account lacks an active, non-expired proxy.
+// and this OpenAI OAuth/SetupToken account lacks an active, non-expired proxy
+// (or uses an https:// proxy while uTLS is active, which silently bypasses uTLS).
 func isOpenAIOAuthBlockedByStrictProxy(cfg *config.Config, account *Account, now time.Time) bool {
 	if !isOpenAIOAuthStrictProxyEnabledForConfig(cfg) || account == nil {
 		return false
@@ -64,7 +82,50 @@ func isOpenAIOAuthBlockedByStrictProxy(cfg *config.Config, account *Account, now
 	if !isOpenAIOAuthGuardedAccount(account.Platform, account.Type, account.IsCredentialShadow()) {
 		return false
 	}
-	return !hasActiveUnexpiredProxy(account, now)
+	if !hasActiveUnexpiredProxy(account, now) {
+		return true
+	}
+	if (account.IsTLSFingerprintEnabled() || (cfg != nil && cfg.Gateway.OpenAIOAuthTLSFingerprintEnabled)) &&
+		isHTTPSProxyProtocol(account.Proxy.Protocol) {
+		return true
+	}
+	return false
+}
+
+// resolveOpenAIOAuthStrictProxyURL resolves an OpenAI OAuth account's bound proxy
+// for background/side-channel calls (privacy opt-out, quota/usage probes). Under
+// strict-proxy mode it returns an error instead of falling back to direct VPS egress.
+func resolveOpenAIOAuthStrictProxyURL(ctx context.Context, proxyRepo ProxyRepository, account *Account) (string, error) {
+	if account == nil {
+		return "", fmt.Errorf("account is nil")
+	}
+	strict := IsOpenAIOAuthStrictProxyEnabled()
+	var proxy *Proxy
+	if account.Proxy != nil {
+		proxy = account.Proxy
+	} else if account.ProxyID != nil && proxyRepo != nil {
+		p, err := proxyRepo.GetByID(ctx, *account.ProxyID)
+		if err != nil {
+			if strict {
+				return "", infraerrors.Newf(http.StatusServiceUnavailable, "OPENAI_OAUTH_PROXY_UNAVAILABLE", "failed to load bound proxy: %v", err)
+			}
+			return "", nil
+		}
+		proxy = p
+	}
+	if proxy == nil {
+		if strict {
+			return "", infraerrors.New(http.StatusServiceUnavailable, "OPENAI_OAUTH_PROXY_REQUIRED", "OpenAI OAuth account has no active proxy; refusing direct VPS egress")
+		}
+		return "", nil
+	}
+	if strict && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
+		return "", infraerrors.New(http.StatusServiceUnavailable, "OPENAI_OAUTH_PROXY_INACTIVE", "bound proxy is inactive or expired; refusing direct VPS egress")
+	}
+	if strict && (account.IsTLSFingerprintEnabled() || IsOpenAIOAuthTLSDefaultEnabled()) && isHTTPSProxyProtocol(proxy.Protocol) {
+		return "", infraerrors.New(http.StatusServiceUnavailable, "OPENAI_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS", "bound https:// proxy bypasses uTLS; refusing OpenAI OAuth call")
+	}
+	return proxy.URL(), nil
 }
 
 // applyOpenAIOAuthSafeDefaultsForCreate injects anti-risk defaults for newly created
@@ -160,6 +221,12 @@ func (s *adminServiceImpl) validateOpenAIOAuthProxyPolicy(
 		return infraerrors.BadRequest(
 			"OPENAI_OAUTH_PROXY_INACTIVE",
 			fmt.Sprintf("selected proxy %q is inactive or expired and cannot be assigned to an OpenAI OAuth account", proxy.Name),
+		)
+	}
+	if strictProxy && s.cfg.Gateway.OpenAIOAuthTLSFingerprintEnabled && isHTTPSProxyProtocol(proxy.Protocol) {
+		return infraerrors.BadRequest(
+			"OPENAI_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS",
+			fmt.Sprintf("proxy %q uses https:// protocol which bypasses uTLS fingerprinting; use http:// or socks5:// / socks5h:// residential proxy instead", proxy.Name),
 		)
 	}
 

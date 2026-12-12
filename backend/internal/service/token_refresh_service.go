@@ -1521,11 +1521,10 @@ func (s *TokenRefreshService) ensureOpenAIPrivacy(ctx context.Context, account *
 		return
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil && s.proxyRepo != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, proxyErr := resolveOpenAIOAuthStrictProxyURL(ctx, s.proxyRepo, account)
+	if proxyErr != nil {
+		slog.Warn("token_refresh.openai_privacy_skipped_strict_proxy", "account_id", account.ID, "error", proxyErr)
+		return
 	}
 
 	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)

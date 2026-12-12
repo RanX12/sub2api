@@ -776,7 +776,7 @@ func NewAdminService(
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 ) AdminService {
 	if cfg != nil {
-		SetOpenAIOAuthStrictProxyEnabled(cfg.Gateway.OpenAIOAuthStrictProxy)
+		PublishOpenAIAntiDowngradeFlags(cfg)
 		PublishClaudeAntiBanFlags(cfg)
 	}
 	return &adminServiceImpl{

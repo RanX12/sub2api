@@ -2051,11 +2051,10 @@ func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Acc
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, proxyErr := resolveOpenAIOAuthStrictProxyURL(ctx, s.proxyRepo, account)
+	if proxyErr != nil {
+		logger.LegacyPrintf("service.admin", "skip_openai_privacy_ensure_strict_proxy: account_id=%d err=%v", account.ID, proxyErr)
+		return ""
 	}
 
 	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)
@@ -2085,11 +2084,10 @@ func (s *adminServiceImpl) ForceOpenAIPrivacy(ctx context.Context, account *Acco
 		return ""
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
-		if p, err := s.proxyRepo.GetByID(ctx, *account.ProxyID); err == nil && p != nil {
-			proxyURL = p.URL()
-		}
+	proxyURL, proxyErr := resolveOpenAIOAuthStrictProxyURL(ctx, s.proxyRepo, account)
+	if proxyErr != nil {
+		logger.LegacyPrintf("service.admin", "skip_openai_privacy_ensure_strict_proxy: account_id=%d err=%v", account.ID, proxyErr)
+		return ""
 	}
 
 	mode := disableOpenAITraining(ctx, s.privacyClientFactory, token, proxyURL)

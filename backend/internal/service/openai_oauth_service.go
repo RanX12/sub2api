@@ -73,6 +73,9 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 			if IsOpenAIOAuthStrictProxyEnabled() && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
 				return nil, infraerrors.BadRequest("OPENAI_OAUTH_PROXY_INACTIVE", "selected proxy is inactive or expired")
 			}
+			if IsOpenAIOAuthStrictProxyEnabled() && IsOpenAIOAuthTLSDefaultEnabled() && isHTTPSProxyProtocol(proxy.Protocol) {
+				return nil, infraerrors.BadRequest("OPENAI_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS", "https:// proxy bypasses uTLS; use http:// or socks5:// residential proxy")
+			}
 			proxyURL = proxy.URL()
 		}
 	}
@@ -159,6 +162,9 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		if proxy != nil {
 			if IsOpenAIOAuthStrictProxyEnabled() && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
 				return nil, infraerrors.BadRequest("OPENAI_OAUTH_PROXY_INACTIVE", "selected proxy is inactive or expired")
+			}
+			if IsOpenAIOAuthStrictProxyEnabled() && IsOpenAIOAuthTLSDefaultEnabled() && isHTTPSProxyProtocol(proxy.Protocol) {
+				return nil, infraerrors.BadRequest("OPENAI_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS", "https:// proxy bypasses uTLS; use http:// or socks5:// residential proxy")
 			}
 			proxyURL = proxy.URL()
 		}
@@ -366,6 +372,9 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		} else if proxy != nil {
 			if IsOpenAIOAuthStrictProxyEnabled() && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
 				return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_OAUTH_PROXY_INACTIVE", "bound proxy is inactive or expired; refusing direct VPS token refresh")
+			}
+			if IsOpenAIOAuthStrictProxyEnabled() && (account.IsTLSFingerprintEnabled() || IsOpenAIOAuthTLSDefaultEnabled()) && isHTTPSProxyProtocol(proxy.Protocol) {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS", "bound https:// proxy bypasses uTLS; refusing OpenAI token refresh")
 			}
 			proxyURL = proxy.URL()
 		}

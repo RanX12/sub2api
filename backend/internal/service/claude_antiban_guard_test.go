@@ -420,3 +420,83 @@ func TestClaudeRiskGuard_GraduatedCoolingAndTestPayload(t *testing.T) {
 	rawPayload, _ := json.Marshal(payload)
 	require.True(t, systemHasBillingAttributionBlock(rawPayload))
 }
+
+func TestOpenAIOAuthHTTPSProxyBlockedAndSideChannelStrictProxy(t *testing.T) {
+	now := time.Now()
+	future := now.Add(24 * time.Hour)
+	past := now.Add(-time.Hour)
+
+	proxyRepo := &stubAntiDowngradeProxyRepo{
+		proxies: map[int64]*Proxy{
+			1: {ID: 1, Name: "openai-https", Protocol: "https", Status: StatusActive, ExpiresAt: &future},
+			2: {ID: 2, Name: "openai-socks5", Protocol: "socks5", Status: StatusActive, ExpiresAt: &future},
+			3: {ID: 3, Name: "openai-expired", Protocol: "http", Status: StatusActive, ExpiresAt: &past},
+		},
+	}
+
+	cfg := &config.Config{
+		Gateway: config.GatewayConfig{
+			OpenAIOAuthStrictProxy:           true,
+			OpenAIOAuthTLSFingerprintEnabled: true,
+		},
+	}
+	svc := &adminServiceImpl{cfg: cfg, proxyRepo: proxyRepo}
+
+	httpsID := int64(1)
+	socksID := int64(2)
+	expiredID := int64(3)
+
+	// https:// proxy rejected for OpenAI OAuth when uTLS is active
+	require.ErrorContains(t, svc.validateOpenAIOAuthProxyPolicy(context.Background(), PlatformOpenAI, AccountTypeOAuth, false, 0, &httpsID), "bypasses uTLS")
+	require.NoError(t, svc.validateOpenAIOAuthProxyPolicy(context.Background(), PlatformOpenAI, AccountTypeOAuth, false, 0, &socksID))
+
+	// Runtime strict proxy check blocks https:// proxy
+	accHTTPS := &Account{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ProxyID: &httpsID, Proxy: proxyRepo.proxies[1]}
+	require.True(t, isOpenAIOAuthBlockedByStrictProxy(cfg, accHTTPS, now))
+
+	// Side-channel resolver (privacy opt-out, quota probe, codex probe) refuses nil/expired/https proxies
+	prevStrict := IsOpenAIOAuthStrictProxyEnabled()
+	prevTLS := IsOpenAIOAuthTLSDefaultEnabled()
+	PublishOpenAIAntiDowngradeFlags(cfg)
+	defer func() {
+		SetOpenAIOAuthStrictProxyEnabled(prevStrict)
+		openAIOAuthTLSDefaultFlag.Store(prevTLS)
+	}()
+
+	_, err := resolveOpenAIOAuthStrictProxyURL(context.Background(), proxyRepo, &Account{ID: 12, Platform: PlatformOpenAI, Type: AccountTypeOAuth})
+	require.ErrorContains(t, err, "no active proxy")
+
+	_, err = resolveOpenAIOAuthStrictProxyURL(context.Background(), proxyRepo, &Account{ID: 13, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ProxyID: &expiredID})
+	require.ErrorContains(t, err, "inactive or expired")
+
+	_, err = resolveOpenAIOAuthStrictProxyURL(context.Background(), proxyRepo, &Account{ID: 14, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ProxyID: &httpsID})
+	require.ErrorContains(t, err, "bypasses uTLS")
+
+	u, err := resolveOpenAIOAuthStrictProxyURL(context.Background(), proxyRepo, &Account{ID: 15, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ProxyID: &socksID})
+	require.NoError(t, err)
+	require.NotEmpty(t, u)
+}
+
+func TestClaudePreExistingAccountDeterministicDeviceIDFallback(t *testing.T) {
+	prev := IsClaudeOAuthPersistentIdentityEnabled()
+	SetClaudeOAuthPersistentIdentityEnabled(true)
+	defer SetClaudeOAuthPersistentIdentityEnabled(prev)
+
+	// Legacy account without claude_user_id in Extra
+	legacy := &Account{
+		ID:       505,
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeOAuth,
+		Extra:    map[string]any{"account_uuid": "99999999-aaaa-4bbb-8ccc-dddddddddddd"},
+	}
+
+	fp1 := ExtractPersistedClaudeFingerprint(legacy)
+	fp2 := ExtractPersistedClaudeFingerprint(legacy)
+	require.NotNil(t, fp1)
+	require.NotNil(t, fp2)
+	require.True(t, claudeHexDeviceIDRe.MatchString(fp1.ClientID))
+	require.Equal(t, fp1.ClientID, fp2.ClientID)
+	require.Equal(t, fp1.StainlessOS, fp2.StainlessOS)
+	require.Equal(t, fp1.StainlessArch, fp2.StainlessArch)
+}
+

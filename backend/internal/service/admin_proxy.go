@@ -124,13 +124,20 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	if err := s.validateProxyDirectFallbackForClaude(ctx, id, mode); err != nil {
 		return nil, err
 	}
-	if input.Protocol != "" && isHTTPSProxyProtocol(input.Protocol) && s.cfg != nil && s.cfg.Gateway.ClaudeOAuthStrictProxy && s.proxyRepo != nil {
+	if input.Protocol != "" && isHTTPSProxyProtocol(input.Protocol) && s.cfg != nil && s.proxyRepo != nil &&
+		(s.cfg.Gateway.ClaudeOAuthStrictProxy || s.cfg.Gateway.OpenAIOAuthStrictProxy) {
 		if summaries, err := s.proxyRepo.ListAccountSummariesByProxyID(ctx, id); err == nil {
 			for _, acc := range summaries {
-				if isClaudeOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+				if s.cfg.Gateway.ClaudeOAuthStrictProxy && isClaudeOAuthGuardedAccount(acc.Platform, acc.Type, false) {
 					return nil, infraerrors.BadRequest(
 						"CLAUDE_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS",
 						fmt.Sprintf("cannot switch proxy protocol to https while Claude OAuth account %q is bound (https:// bypasses uTLS)", acc.Name),
+					)
+				}
+				if s.cfg.Gateway.OpenAIOAuthStrictProxy && isOpenAIOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+					return nil, infraerrors.BadRequest(
+						"OPENAI_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS",
+						fmt.Sprintf("cannot switch proxy protocol to https while OpenAI OAuth account %q is bound (https:// bypasses uTLS)", acc.Name),
 					)
 				}
 			}

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -993,18 +994,56 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	// 强制统一开启时客户端身份不参与构造，探针与真实转发用同一套规范身份出站。
 	enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
-
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	if fpIDs := resolveCodexFingerprintIDsFromRequest(account, req.Header); fpIDs != nil {
+		applyCodexFingerprintHeaders(req.Header, fpIDs)
 	}
-	client, err := httppool.GetClient(httppool.Options{
-		ProxyURL:              proxyURL,
-		Timeout:               15 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("build openai probe client: %w", err)
+
+	proxyURL, proxyErr := resolveOpenAIOAuthStrictProxyURL(ctx, nil, account)
+	if proxyErr != nil {
+		return nil, proxyErr
+	}
+
+	var client *http.Client
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
+	if tlsProfile == nil && IsOpenAIOAuthTLSDefaultEnabled() && account.IsOpenAIOAuthLike() {
+		tlsProfile = &tlsfingerprint.Profile{Name: "Built-in Default (Node.js 24.x)"}
+	}
+	if tlsProfile != nil {
+		transport := &http.Transport{
+			ResponseHeaderTimeout: 10 * time.Second,
+			ForceAttemptHTTP2:     false,
+		}
+		if proxyURL == "" {
+			transport.DialTLSContext = tlsfingerprint.NewDialer(tlsProfile, nil).DialTLSContext
+		} else if parsedProxy, perr := url.Parse(proxyURL); perr == nil {
+			switch strings.ToLower(parsedProxy.Scheme) {
+			case "socks5", "socks5h":
+				transport.DialTLSContext = tlsfingerprint.NewSOCKS5ProxyDialer(tlsProfile, parsedProxy).DialTLSContext
+			case "http":
+				transport.DialTLSContext = tlsfingerprint.NewHTTPProxyDialer(tlsProfile, parsedProxy).DialTLSContext
+			default:
+				tlsProfile = nil
+			}
+		} else {
+			return nil, fmt.Errorf("invalid proxy url for openai probe: %w", perr)
+		}
+		if tlsProfile != nil {
+			client = &http.Client{
+				Timeout:   15 * time.Second,
+				Transport: transport,
+			}
+		}
+	}
+	if client == nil {
+		var clientErr error
+		client, clientErr = httppool.GetClient(httppool.Options{
+			ProxyURL:              proxyURL,
+			Timeout:               15 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+		})
+		if clientErr != nil {
+			return nil, fmt.Errorf("build openai probe client: %w", clientErr)
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {

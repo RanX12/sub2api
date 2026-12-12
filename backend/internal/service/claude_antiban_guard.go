@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -180,16 +181,34 @@ func EnsureClaudePersistentIdentityExtra(extra map[string]any, seed string) (map
 }
 
 // ExtractPersistedClaudeFingerprint builds a Fingerprint from accounts.extra when
-// persistent identity fields exist. Returns nil if no persisted device_id is stored.
+// persistent identity fields exist. When persistent identity mode is enabled for a
+// pre-existing account that lacks claude_user_id in Extra, derives a deterministic
+// 64-hex device_id + heterogeneous OS/Arch/Runtime preset from account ID/UUID so
+// Redis restarts or 48MB LRU eviction never rotate the account's device identity.
 func ExtractPersistedClaudeFingerprint(account *Account) *Fingerprint {
 	if account == nil || !account.IsAnthropicOAuthOrSetupToken() {
 		return nil
 	}
 	deviceID := strings.TrimSpace(account.GetClaudeUserID())
+	presetSeed := ""
 	if deviceID == "" {
-		return nil
+		if !IsClaudeOAuthPersistentIdentityEnabled() || account.ID <= 0 {
+			return nil
+		}
+		seedInput := fmt.Sprintf("claude-persistent-device:%d:%s", account.ID, strings.TrimSpace(account.GetExtraString("account_uuid")))
+		sum := sha256.Sum256([]byte(seedInput))
+		deviceID = hex.EncodeToString(sum[:])
+		presetSeed = seedInput
 	}
 	df := defaultFingerprint()
+	if presetSeed != "" {
+		preset := selectClaudeDeviceProfilePreset(presetSeed)
+		df.StainlessOS = preset.OS
+		df.StainlessArch = preset.Arch
+		df.StainlessRuntime = preset.Runtime
+		df.StainlessRuntimeVersion = preset.RuntimeVersion
+		df.StainlessPackageVersion = preset.SDKVersion
+	}
 	fp := &Fingerprint{
 		ClientID:                deviceID,
 		UserAgent:               df.UserAgent,

@@ -942,6 +942,9 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	var isOAuth bool
 
 	if credentialAccount.IsOAuth() {
+		if isOpenAIOAuthBlockedByStrictProxy(s.cfg, credentialAccount, time.Now()) {
+			return s.sendErrorAndEnd(c, "OpenAI OAuth account lacks an active uTLS-compatible residential proxy (direct VPS egress is disabled)")
+		}
 		isOAuth = true
 		// Agent Identity signs each request and does not retain the OAuth token.
 		if !credentialAccount.IsOpenAIAgentIdentity() {
@@ -2300,6 +2303,9 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 
 	switch {
 	case credentialAccount.IsOAuth():
+		if isOpenAIOAuthBlockedByStrictProxy(s.cfg, credentialAccount, time.Now()) {
+			return s.sendErrorAndEnd(c, "OpenAI OAuth account lacks an active uTLS-compatible residential proxy (direct VPS egress is disabled)")
+		}
 		isOAuth = true
 		if !credentialAccount.IsOpenAIAgentIdentity() {
 			authToken = credentialAccount.GetOpenAIAccessToken()
@@ -3236,6 +3242,9 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 			return s.sendErrorAndEnd(c, "Failed to resolve account credentials")
 		}
 		credentialAccount = resolved
+	}
+	if isOpenAIOAuthBlockedByStrictProxy(s.cfg, credentialAccount, time.Now()) {
+		return s.sendErrorAndEnd(c, "OpenAI OAuth account lacks an active uTLS-compatible residential proxy (direct VPS egress is disabled)")
 	}
 	authToken := ""
 	if !credentialAccount.IsOpenAIAgentIdentity() {

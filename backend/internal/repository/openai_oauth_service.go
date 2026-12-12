@@ -10,6 +10,8 @@ import (
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/imroc/req/v3"
 )
@@ -120,6 +122,32 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 }
 
 func createOpenAIReqClient(proxyURL string) (*req.Client, error) {
+	if service.IsOpenAIOAuthTLSDefaultEnabled() {
+		trimmed, parsedProxy, err := proxyurl.Parse(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		client := req.C().
+			SetTimeout(120 * time.Second).
+			EnableForceHTTP1().
+			SetCookieJar(nil)
+
+		profile := &tlsfingerprint.Profile{Name: "Built-in Default (Node.js 24.x)"}
+		transport := client.GetTransport()
+		if parsedProxy == nil {
+			transport.DialTLSContext = tlsfingerprint.NewDialer(profile, nil).DialTLSContext
+		} else {
+			switch strings.ToLower(parsedProxy.Scheme) {
+			case "socks5", "socks5h":
+				transport.DialTLSContext = tlsfingerprint.NewSOCKS5ProxyDialer(profile, parsedProxy).DialTLSContext
+			case "http":
+				transport.DialTLSContext = tlsfingerprint.NewHTTPProxyDialer(profile, parsedProxy).DialTLSContext
+			default:
+				client.SetProxyURL(trimmed)
+			}
+		}
+		return instrumentReqClient(client), nil
+	}
 	return getSharedReqClient(reqClientOptions{
 		ProxyURL: proxyURL,
 		Timeout:  120 * time.Second,
