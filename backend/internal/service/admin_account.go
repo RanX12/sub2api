@@ -138,6 +138,15 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	"drive_tier_updated_at":                  {},
 	// Codex fingerprint convergence uses a per-account random seed, never copied from another account.
 	codexFingerprintSeedExtraKey:           {},
+	// Claude persistent device identity belongs to a single account, never copied across accounts.
+	claudeFPExtraUserID:         {},
+	claudeFPExtraOS:             {},
+	claudeFPExtraArch:           {},
+	claudeFPExtraRuntime:        {},
+	claudeFPExtraRuntimeVersion: {},
+	claudeFPExtraSDKVersion:     {},
+	claudeFPExtraLocked:         {},
+	claudeFPExtraUserAgent:      {},
 	"codex_primary_used_percent":           {},
 	"codex_primary_reset_after_seconds":    {},
 	"codex_primary_window_minutes":         {},
@@ -632,6 +641,16 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		return nil, err
 	}
 	accountExtra = applyOpenAIOAuthSafeDefaultsForCreate(s.cfg, input, accountExtra)
+	accountExtra = applyClaudeOAuthSafeDefaultsForCreate(s.cfg, input, accountExtra)
+	claudeTLSEnabled := false
+	if accountExtra != nil {
+		if v, ok := accountExtra["enable_tls_fingerprint"].(bool); ok {
+			claudeTLSEnabled = v
+		}
+	}
+	if err := s.validateClaudeOAuthProxyPolicy(ctx, input.Platform, input.Type, false, 0, input.ProxyID, claudeTLSEnabled); err != nil {
+		return nil, err
+	}
 
 	account, err := buildAccountForCreate(input, accountExtra)
 	if err != nil {
@@ -917,6 +936,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		account.Proxy = nil // 清除关联对象，防止 GORM Save 时根据 Proxy.ID 覆盖 ProxyID
 	}
 	if err := s.validateOpenAIOAuthProxyPolicy(ctx, account.Platform, account.Type, account.IsCredentialShadow(), account.ID, account.ProxyID); err != nil {
+		return nil, err
+	}
+	if err := s.validateClaudeOAuthProxyPolicy(ctx, account.Platform, account.Type, account.IsCredentialShadow(), account.ID, account.ProxyID, account.IsTLSFingerprintEnabled()); err != nil {
 		return nil, err
 	}
 	if !reflect.DeepEqual(previousProbeIdentity, upstreamBillingProbeIdentity(account)) && account.Extra != nil {
@@ -1272,6 +1294,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// 要等母账号下次改 proxy 才覆盖→漂移)。含影子即整体拒绝,提示从选择中剔除影子。
 	if input.ProxyID != nil {
 		var openAIOAuthBatchCount int
+		var claudeOAuthBatchCount int
 		for _, acc := range cachedTargets {
 			if acc != nil && acc.IsCredentialShadow() {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_PROXY_INHERITED",
@@ -1287,11 +1310,27 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 					return nil, err
 				}
 			}
+			if acc != nil && isClaudeOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+				claudeOAuthBatchCount++
+				var nextProxyID *int64
+				if *input.ProxyID > 0 {
+					nextProxyID = input.ProxyID
+				}
+				if err := s.validateClaudeOAuthProxyPolicy(ctx, acc.Platform, acc.Type, false, acc.ID, nextProxyID, acc.IsTLSFingerprintEnabled()); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if s.cfg != nil && s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy > 0 && *input.ProxyID > 0 && openAIOAuthBatchCount > s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy {
 			return nil, infraerrors.BadRequest(
 				"OPENAI_OAUTH_PROXY_LIMIT_EXCEEDED",
 				fmt.Sprintf("cannot bulk-bind %d OpenAI OAuth accounts to one proxy; max allowed per proxy is %d", openAIOAuthBatchCount, s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy),
+			)
+		}
+		if s.cfg != nil && s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy > 0 && *input.ProxyID > 0 && claudeOAuthBatchCount > s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy {
+			return nil, infraerrors.BadRequest(
+				"CLAUDE_OAUTH_PROXY_LIMIT_EXCEEDED",
+				fmt.Sprintf("cannot bulk-bind %d Claude OAuth accounts to one proxy; max allowed per proxy is %d", claudeOAuthBatchCount, s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy),
 			)
 		}
 	}

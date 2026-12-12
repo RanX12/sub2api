@@ -777,6 +777,7 @@ func NewAdminService(
 ) AdminService {
 	if cfg != nil {
 		SetOpenAIOAuthStrictProxyEnabled(cfg.Gateway.OpenAIOAuthStrictProxy)
+		PublishClaudeAntiBanFlags(cfg)
 	}
 	return &adminServiceImpl{
 		cfg:                  cfg,

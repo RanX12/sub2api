@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/oauth"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -96,12 +98,9 @@ func (s *OAuthService) generateAuthURLWithScope(ctx context.Context, scope strin
 	}
 
 	// Get proxy URL if specified
-	var proxyURL string
-	if proxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := s.resolveClaudeOAuthProxyURL(ctx, proxyID, "initiate Claude OAuth")
+	if err != nil {
+		return nil, err
 	}
 
 	// Store session
@@ -154,10 +153,13 @@ func (s *OAuthService) ExchangeCode(ctx context.Context, input *ExchangeCodeInpu
 	// Get proxy URL
 	proxyURL := session.ProxyURL
 	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
+		resolved, err := s.resolveClaudeOAuthProxyURL(ctx, input.ProxyID, "exchange Claude OAuth code")
+		if err != nil {
+			return nil, err
 		}
+		proxyURL = resolved
+	} else if IsClaudeOAuthStrictProxyEnabled() && proxyURL == "" {
+		return nil, infraerrors.BadRequest("CLAUDE_OAUTH_PROXY_REQUIRED", "an active residential proxy is required to exchange Claude OAuth code")
 	}
 
 	// Determine if this is a setup token (scope is inference only)
@@ -184,13 +186,16 @@ type CookieAuthInput struct {
 
 // CookieAuth performs OAuth using sessionKey (cookie-based auto-auth)
 func (s *OAuthService) CookieAuth(ctx context.Context, input *CookieAuthInput) (*TokenInfo, error) {
+	if IsClaudeOAuthDisableCookieAuthEnabled() {
+		return nil, infraerrors.BadRequest(
+			"CLAUDE_COOKIE_AUTH_DISABLED",
+			"Claude sessionKey CookieAuth is disabled for anti-ban protection; use strict same-proxy PKCE OAuth or native Claude Code credentials import instead",
+		)
+	}
 	// Get proxy URL if specified
-	var proxyURL string
-	if input.ProxyID != nil {
-		proxy, err := s.proxyRepo.GetByID(ctx, *input.ProxyID)
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
-		}
+	proxyURL, err := s.resolveClaudeOAuthProxyURL(ctx, input.ProxyID, "perform Claude CookieAuth")
+	if err != nil {
+		return nil, err
 	}
 
 	// Determine scope and if this is a setup token
@@ -310,14 +315,51 @@ func (s *OAuthService) RefreshAccountToken(ctx context.Context, account *Account
 	}
 
 	var proxyURL string
-	if account.ProxyID != nil {
+	if account.ProxyID != nil && s.proxyRepo != nil {
 		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
+		if err != nil {
+			if IsClaudeOAuthStrictProxyEnabled() {
+				return nil, infraerrors.Newf(http.StatusServiceUnavailable, "CLAUDE_OAUTH_PROXY_UNAVAILABLE", "failed to load bound proxy for Claude token refresh: %v", err)
+			}
+		} else if proxy != nil {
+			if IsClaudeOAuthStrictProxyEnabled() && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "CLAUDE_OAUTH_PROXY_INACTIVE", "bound proxy is inactive or expired; refusing direct VPS Claude token refresh")
+			}
+			if IsClaudeOAuthStrictProxyEnabled() && account.IsTLSFingerprintEnabled() && isHTTPSProxyProtocol(proxy.Protocol) {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "CLAUDE_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS", "bound https:// proxy bypasses uTLS; refusing Claude token refresh")
+			}
 			proxyURL = proxy.URL()
 		}
 	}
+	if IsClaudeOAuthStrictProxyEnabled() && proxyURL == "" {
+		return nil, infraerrors.New(http.StatusServiceUnavailable, "CLAUDE_OAUTH_PROXY_REQUIRED", "Claude OAuth account has no active proxy; refusing direct VPS token refresh")
+	}
 
 	return s.RefreshToken(ctx, refreshToken, proxyURL)
+}
+
+func (s *OAuthService) resolveClaudeOAuthProxyURL(ctx context.Context, proxyID *int64, action string) (string, error) {
+	var proxyURL string
+	if proxyID != nil && s.proxyRepo != nil {
+		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
+		if err != nil {
+			if IsClaudeOAuthStrictProxyEnabled() {
+				return "", infraerrors.BadRequest("CLAUDE_OAUTH_PROXY_NOT_FOUND", fmt.Sprintf("proxy not found: %v", err))
+			}
+		} else if proxy != nil {
+			if IsClaudeOAuthStrictProxyEnabled() && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
+				return "", infraerrors.BadRequest("CLAUDE_OAUTH_PROXY_INACTIVE", "selected proxy is inactive or expired")
+			}
+			if IsClaudeOAuthStrictProxyEnabled() && IsClaudeOAuthTLSDefaultEnabled() && isHTTPSProxyProtocol(proxy.Protocol) {
+				return "", infraerrors.BadRequest("CLAUDE_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS", "https:// proxy bypasses uTLS; use http:// or socks5:// residential proxy")
+			}
+			proxyURL = proxy.URL()
+		}
+	}
+	if IsClaudeOAuthStrictProxyEnabled() && proxyURL == "" {
+		return "", infraerrors.BadRequest("CLAUDE_OAUTH_PROXY_REQUIRED", fmt.Sprintf("an active residential proxy is required to %s", action))
+	}
+	return proxyURL, nil
 }
 
 // Stop stops the session store cleanup goroutine

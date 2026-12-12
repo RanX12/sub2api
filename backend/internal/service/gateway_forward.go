@@ -34,8 +34,11 @@ const (
 )
 
 func (s *GatewayService) shouldRetryUpstreamError(account *Account, statusCode int) bool {
-	// OAuth/Setup Token 账号：仅 403 重试
+	// OAuth/Setup Token 账号：仅 403 重试（Claude 防封开启时禁用 403 同号重试，避免 10 秒内重砸 5 次加速封号）
 	if account.IsOAuth() {
+		if statusCode == 403 && s.cfg != nil && s.cfg.Gateway.ClaudeOAuthDisable403Retry && account.IsAnthropicOAuthOrSetupToken() {
+			return false
+		}
 		return statusCode == 403
 	}
 
@@ -137,6 +140,32 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
 		return nil, err
+	}
+	if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"type": "error",
+			"error": gin.H{
+				"type":    "api_error",
+				"message": "Claude OAuth account lacks an active uTLS-compatible residential proxy; direct VPS egress is disabled",
+			},
+		})
+		return nil, fmt.Errorf("claude oauth strict proxy blocked account %d", account.ID)
+	}
+	if s.cfg != nil && s.cfg.Gateway.ClaudeOAuthStrictOfficialClient && account != nil && account.IsAnthropicOAuthOrSetupToken() {
+		var reqHeaders http.Header
+		if c != nil && c.Request != nil {
+			reqHeaders = c.Request.Header
+		}
+		if !isStrictOfficialClaudeCodeTraffic(ctx, reqHeaders, parsed.Body.Bytes(), parsed) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"type": "error",
+				"error": gin.H{
+					"type":    "permission_error",
+					"message": "Claude OAuth accounts only accept official Claude Code (CLI / VSCode / JetBrains) requests",
+				},
+			})
+			return nil, ErrClaudeCodeOnly
+		}
 	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
@@ -273,7 +302,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 
 		normalizeOpts := claudeOAuthNormalizeOptions{}
 		if s.identityService != nil && c != nil {
-			fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header)
+			fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, c.Request.Header)
 			if err == nil && fp != nil {
 				// metadata 透传开启时跳过 metadata 注入
 				_, mimicMPT, _ := s.settingService.GetGatewayForwardingSettings(ctx)
@@ -393,6 +422,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 调试日志：记录即将转发的账号信息
 	logger.LegacyPrintf("service.gateway", "[Forward] Using account: ID=%d Name=%s Platform=%s Type=%s TLSFingerprint=%v Proxy=%s",
 		account.ID, account.Name, account.Platform, account.Type, tlsProfile, proxyURL)
+
+	if err := applyClaudeOAuthRequestJitter(ctx, s.cfg, account); err != nil {
+		return nil, err
+	}
 	// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
 	if err := replaceBody(StripEmptyTextBlocks(body)); err != nil {
 		return nil, err
@@ -857,6 +890,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	}
 
 	// 处理正常响应
+	if s.rateLimitService != nil {
+		s.rateLimitService.RecordClaudeSuccess(account)
+	}
 
 	if !bytes.Equal(lastWireBody, body) {
 		// 成功后再同步最终 wire body，避免失败重试从已签名 CCH 的 body 继续派生。

@@ -81,6 +81,9 @@ type TokenRefreshService struct {
 	providerGates map[string]*tokenRefreshRateGate
 	providerPools map[string]*tokenRefreshConcurrencyGate
 
+	lastRefreshMu sync.Mutex
+	lastRefreshed map[int64]time.Time
+
 	// Test-only duration seam; production uses TokenRefreshConfig seconds.
 	attemptTimeoutOverride time.Duration
 }
@@ -601,6 +604,49 @@ func isStrictlyIncreasingAccountPage(accounts []Account, afterID int64) bool {
 	return true
 }
 
+func (s *TokenRefreshService) refreshWindowForPlatform(platform string, globalWindow time.Duration) time.Duration {
+	if platform != PlatformAnthropic {
+		return globalWindow
+	}
+	if s.cfg != nil && s.cfg.AnthropicRefreshBeforeExpiryHours > 0 {
+		w := time.Duration(s.cfg.AnthropicRefreshBeforeExpiryHours * float64(time.Hour))
+		if w > 4*time.Hour {
+			return claudeMaxSafeRefreshWindow
+		}
+		return w
+	}
+	if globalWindow > 4*time.Hour {
+		return claudeMaxSafeRefreshWindow
+	}
+	return globalWindow
+}
+
+func (s *TokenRefreshService) isWithinMinRefreshInterval(accountID int64, now time.Time) bool {
+	if s == nil || s.cfg == nil || s.cfg.MinRefreshIntervalMinutes <= 0 || accountID <= 0 {
+		return false
+	}
+	minInterval := time.Duration(s.cfg.MinRefreshIntervalMinutes) * time.Minute
+	s.lastRefreshMu.Lock()
+	defer s.lastRefreshMu.Unlock()
+	if s.lastRefreshed == nil {
+		return false
+	}
+	last, ok := s.lastRefreshed[accountID]
+	return ok && now.Sub(last) < minInterval
+}
+
+func (s *TokenRefreshService) markRefreshed(accountID int64, now time.Time) {
+	if s == nil || accountID <= 0 {
+		return
+	}
+	s.lastRefreshMu.Lock()
+	defer s.lastRefreshMu.Unlock()
+	if s.lastRefreshed == nil {
+		s.lastRefreshed = make(map[int64]time.Time)
+	}
+	s.lastRefreshed[accountID] = now
+}
+
 func (s *TokenRefreshService) processCandidatePage(
 	ctx context.Context,
 	accounts []Account,
@@ -609,6 +655,7 @@ func (s *TokenRefreshService) processCandidatePage(
 ) tokenRefreshPageStats {
 	stats := tokenRefreshPageStats{total: len(accounts)}
 	groups := make(map[string][]*Account)
+	now := time.Now()
 	for i := range accounts {
 		account := &accounts[i]
 		state := providerStates[account.Platform]
@@ -616,7 +663,12 @@ func (s *TokenRefreshService) processCandidatePage(
 			continue
 		}
 		stats.oauth++
-		if !state.registration.refresher.NeedsRefresh(account, refreshWindow) {
+		platformWindow := s.refreshWindowForPlatform(account.Platform, refreshWindow)
+		if !state.registration.refresher.NeedsRefresh(account, platformWindow) {
+			continue
+		}
+		if s.isWithinMinRefreshInterval(account.ID, now) {
+			stats.skipped++
 			continue
 		}
 		stats.needsRefresh++
@@ -632,10 +684,11 @@ func (s *TokenRefreshService) processCandidatePage(
 	var wg sync.WaitGroup
 	for platform, group := range groups {
 		state := providerStates[platform]
+		platformWindow := s.refreshWindowForPlatform(platform, refreshWindow)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			refreshed, skipped, failed := s.processProviderAccounts(ctx, state, group, refreshWindow)
+			refreshed, skipped, failed := s.processProviderAccounts(ctx, state, group, platformWindow)
 			results <- providerResult{refreshed: refreshed, skipped: skipped, failed: failed}
 		}()
 	}
@@ -699,6 +752,7 @@ func (s *TokenRefreshService) processProviderAccounts(
 		switch {
 		case result.err == nil:
 			refreshed++
+			s.markRefreshed(result.accountID, time.Now())
 			slog.Info("token_refresh.account_refreshed", "account_id", result.accountID, "platform", state.registration.platform)
 		case errors.Is(result.err, errRefreshSkipped):
 			skipped++

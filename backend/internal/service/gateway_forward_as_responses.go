@@ -39,6 +39,24 @@ func (s *GatewayService) ForwardAsResponses(
 	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
 		return nil, err
 	}
+	if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": gin.H{
+				"type":    "server_error",
+				"message": "Claude OAuth account lacks an active uTLS-compatible residential proxy; direct VPS egress is disabled",
+			},
+		})
+		return nil, fmt.Errorf("claude oauth strict proxy blocked account %d", account.ID)
+	}
+	if s.cfg != nil && s.cfg.Gateway.ClaudeOAuthStrictOfficialClient && account != nil && account.IsAnthropicOAuthOrSetupToken() {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error": gin.H{
+				"type":    "permission_error",
+				"message": "Claude OAuth accounts only accept official Claude Code (CLI / VSCode / JetBrains) requests; Responses bridge is disabled",
+			},
+		})
+		return nil, ErrClaudeCodeOnly
+	}
 
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
 	if err != nil {

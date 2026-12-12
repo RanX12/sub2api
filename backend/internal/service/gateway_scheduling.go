@@ -1321,6 +1321,9 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 	if account == nil {
 		return false
 	}
+	if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
+		return false
+	}
 	return account.IsSchedulable()
 }
 

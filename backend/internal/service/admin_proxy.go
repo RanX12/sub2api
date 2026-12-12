@@ -121,6 +121,21 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	if err := s.validateProxyDirectFallbackForOpenAI(ctx, id, mode); err != nil {
 		return nil, err
 	}
+	if err := s.validateProxyDirectFallbackForClaude(ctx, id, mode); err != nil {
+		return nil, err
+	}
+	if input.Protocol != "" && isHTTPSProxyProtocol(input.Protocol) && s.cfg != nil && s.cfg.Gateway.ClaudeOAuthStrictProxy && s.proxyRepo != nil {
+		if summaries, err := s.proxyRepo.ListAccountSummariesByProxyID(ctx, id); err == nil {
+			for _, acc := range summaries {
+				if isClaudeOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+					return nil, infraerrors.BadRequest(
+						"CLAUDE_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS",
+						fmt.Sprintf("cannot switch proxy protocol to https while Claude OAuth account %q is bound (https:// bypasses uTLS)", acc.Name),
+					)
+				}
+			}
+		}
+	}
 	if input.ExpiryWarnDays != nil && *input.ExpiryWarnDays < 0 {
 		return nil, infraerrors.BadRequest("PROXY_WARN_DAYS_INVALID", "expiry_warn_days must be >= 0")
 	}

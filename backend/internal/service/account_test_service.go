@@ -578,6 +578,9 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	var apiURL string
 
 	if account.IsOAuth() {
+		if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
+			return s.sendErrorAndEnd(c, "Claude OAuth account lacks an active uTLS-compatible residential proxy (direct VPS egress is disabled)")
+		}
 		apiURL = testClaudeAPIURL
 		authToken = account.GetCredential("access_token")
 		if authToken == "" {
@@ -609,10 +612,24 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	// Create Claude Code style payload (same for all account types)
-	payload, err := createTestPayload(testModelID)
-	if err != nil {
-		return s.sendErrorAndEnd(c, "Failed to create test payload")
+	// Create Claude Code style payload. For Claude OAuth accounts, reuse persisted
+	// device identity + account_uuid + billing attribution block to avoid leaking
+	// a mismatched random legacy fingerprint during connection tests.
+	var payload map[string]any
+	var testFP *Fingerprint
+	var testUA string
+	var err error
+	if account.IsAnthropicOAuthOrSetupToken() {
+		testFP = ExtractPersistedClaudeFingerprint(account)
+		payload, testUA, err = buildClaudeAccountTestPayload(account, testFP, testModelID)
+		if err != nil {
+			return s.sendErrorAndEnd(c, "Failed to create test payload")
+		}
+	} else {
+		payload, err = createTestPayload(testModelID)
+		if err != nil {
+			return s.sendErrorAndEnd(c, "Failed to create test payload")
+		}
 	}
 	payloadBytes, _ := json.Marshal(payload)
 
@@ -627,15 +644,41 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	// Set common headers
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("Accept", "application/json")
 
 	// Apply Claude Code client headers
 	for key, value := range claude.DefaultHeaders() {
 		req.Header.Set(key, value)
 	}
 
-	// Set authentication header
+	// Set authentication & official CLI fingerprint headers
 	if account.IsOAuth() {
-		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
+		if testFP != nil {
+			if testFP.StainlessLang != "" {
+				req.Header.Set("X-Stainless-Lang", testFP.StainlessLang)
+			}
+			if testFP.StainlessPackageVersion != "" {
+				req.Header.Set("X-Stainless-Package-Version", testFP.StainlessPackageVersion)
+			}
+			if testFP.StainlessOS != "" {
+				req.Header.Set("X-Stainless-OS", testFP.StainlessOS)
+			}
+			if testFP.StainlessArch != "" {
+				req.Header.Set("X-Stainless-Arch", testFP.StainlessArch)
+			}
+			if testFP.StainlessRuntime != "" {
+				req.Header.Set("X-Stainless-Runtime", testFP.StainlessRuntime)
+			}
+			if testFP.StainlessRuntimeVersion != "" {
+				req.Header.Set("X-Stainless-Runtime-Version", testFP.StainlessRuntimeVersion)
+			}
+		}
+		if testUA != "" {
+			req.Header.Set("User-Agent", testUA)
+		}
+		req.Header.Set("x-stainless-helper-method", "stream")
+		req.Header.Set("x-client-request-id", generateRandomUUID())
+		req.Header.Set("anthropic-beta", strings.Join(claude.FullClaudeCodeMimicryBetas(), ","))
 		req.Header.Set("Authorization", "Bearer "+authToken)
 	} else {
 		req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)

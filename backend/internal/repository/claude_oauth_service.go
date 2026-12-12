@@ -12,6 +12,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/oauth"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 
@@ -20,9 +21,8 @@ import (
 
 func NewClaudeOAuthClient() service.ClaudeOAuthClient {
 	return &claudeOAuthService{
-		baseURL:       "https://claude.ai",
-		tokenURL:      oauth.TokenURL,
-		clientFactory: createReqClient,
+		baseURL:  "https://claude.ai",
+		tokenURL: oauth.TokenURL,
 	}
 }
 
@@ -32,8 +32,22 @@ type claudeOAuthService struct {
 	clientFactory func(proxyURL string) (*req.Client, error)
 }
 
+func (s *claudeOAuthService) getBrowserClient(proxyURL string) (*req.Client, error) {
+	if s.clientFactory != nil {
+		return s.clientFactory(proxyURL)
+	}
+	return createReqClient(proxyURL)
+}
+
+func (s *claudeOAuthService) getTokenClient(proxyURL string) (*req.Client, error) {
+	if s.clientFactory != nil {
+		return s.clientFactory(proxyURL)
+	}
+	return createClaudeTokenReqClient(proxyURL)
+}
+
 func (s *claudeOAuthService) GetOrganizationUUID(ctx context.Context, sessionKey, proxyURL string) (string, error) {
-	client, err := s.clientFactory(proxyURL)
+	client, err := s.getBrowserClient(proxyURL)
 	if err != nil {
 		return "", fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -92,7 +106,7 @@ func (s *claudeOAuthService) GetOrganizationUUID(ctx context.Context, sessionKey
 }
 
 func (s *claudeOAuthService) GetAuthorizationCode(ctx context.Context, sessionKey, orgUUID, scope, codeChallenge, state, proxyURL string) (string, error) {
-	client, err := s.clientFactory(proxyURL)
+	client, err := s.getBrowserClient(proxyURL)
 	if err != nil {
 		return "", fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -172,7 +186,7 @@ func (s *claudeOAuthService) GetAuthorizationCode(ctx context.Context, sessionKe
 }
 
 func (s *claudeOAuthService) ExchangeCodeForToken(ctx context.Context, code, codeVerifier, state, proxyURL string, isSetupToken bool) (*oauth.TokenResponse, error) {
-	client, err := s.clientFactory(proxyURL)
+	client, err := s.getTokenClient(proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -228,7 +242,7 @@ func (s *claudeOAuthService) ExchangeCodeForToken(ctx context.Context, code, cod
 }
 
 func (s *claudeOAuthService) RefreshToken(ctx context.Context, refreshToken, proxyURL string) (*oauth.TokenResponse, error) {
-	client, err := s.clientFactory(proxyURL)
+	client, err := s.getTokenClient(proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("create HTTP client: %w", err)
 	}
@@ -274,6 +288,38 @@ func createReqClient(proxyURL string) (*req.Client, error) {
 	}
 	if trimmed != "" {
 		client.SetProxyURL(trimmed)
+	}
+
+	return instrumentReqClient(client), nil
+}
+
+// createClaudeTokenReqClient builds an HTTP/1.1 client with the same Node.js 24.x
+// uTLS fingerprint used by /v1/messages (without Chrome ImpersonateChrome headers
+// or Chrome H2 fingerprint), so token exchange & refresh match the API transport stack.
+func createClaudeTokenReqClient(proxyURL string) (*req.Client, error) {
+	trimmed, parsedProxy, err := proxyurl.Parse(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+
+	client := req.C().
+		SetTimeout(60 * time.Second).
+		EnableForceHTTP1().
+		SetCookieJar(nil)
+
+	profile := &tlsfingerprint.Profile{Name: "Built-in Default (Node.js 24.x)"}
+	transport := client.GetTransport()
+	if parsedProxy == nil {
+		transport.DialTLSContext = tlsfingerprint.NewDialer(profile, nil).DialTLSContext
+	} else {
+		switch strings.ToLower(parsedProxy.Scheme) {
+		case "socks5", "socks5h":
+			transport.DialTLSContext = tlsfingerprint.NewSOCKS5ProxyDialer(profile, parsedProxy).DialTLSContext
+		case "http":
+			transport.DialTLSContext = tlsfingerprint.NewHTTPProxyDialer(profile, parsedProxy).DialTLSContext
+		default:
+			client.SetProxyURL(trimmed)
+		}
 	}
 
 	return instrumentReqClient(client), nil

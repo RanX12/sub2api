@@ -83,6 +83,53 @@ gateway:
     forbidden_threshold: 2
     cooldown_steps_minutes: [60, 720, 2880]
 
+  # =========================================================================
+  # Claude/Anthropic Subscription Anti-Ban Guardrails (Fork Custom)
+  # =========================================================================
+  # 1) Never allow Claude OAuth/SetupToken accounts to connect directly via VPS IP
+  #    or via https:// proxies (which bypass uTLS). Enforced on create/update,
+  #    OAuth authorize/exchange/refresh, scheduling, forwarding, usage fetch, test, and proxy expiry.
+  claude_oauth_strict_proxy: true
+  # 2) Strict "1 Claude OAuth account = 1 static residential IP".
+  max_claude_oauth_accounts_per_proxy: 1
+  # 3) Disable high-risk sessionKey CookieAuth login endpoints.
+  claude_oauth_disable_cookie_auth: true
+  # 4) Enforce official Claude Code (CLI / VSCode / JetBrains) traffic ONLY on Claude OAuth accounts.
+  #    Rejects non-CC third-party clients & OpenAI-compat bridges before touching any Claude OAuth account.
+  claude_oauth_strict_official_client: true
+  # 5) Conservative per-account defaults on create: concurrency=1, max_sessions=2, base_rpm=12.
+  claude_oauth_default_concurrency: 1
+  claude_oauth_default_max_sessions: 2
+  claude_oauth_default_base_rpm: 12
+  # 6) Enable Node.js uTLS fingerprinting by default on Claude OAuth accounts.
+  claude_oauth_tls_fingerprint_enabled: true
+  # 7) Subtle randomized pacing jitter (0..250ms) before Claude OAuth dispatch.
+  claude_oauth_request_jitter_max_ms: 250
+  # 8) Never retry the same Claude OAuth account 5x in 10s after a 403.
+  claude_oauth_disable_403_retry: true
+  # 9) Default to passive response-header usage sampling (avoid polling /api/oauth/usage).
+  claude_oauth_passive_usage_only: true
+  # 10) Serve /v1/messages/count_tokens locally for Claude OAuth to reduce upstream surface.
+  claude_oauth_local_count_tokens: true
+  # 11) Persist heterogeneous device_id + OS/Arch/Runtime into PostgreSQL and lock against client drift.
+  claude_oauth_persistent_identity: true
+  # 12) Passive anti-ban risk guard (graduated cooling: 2h -> 12h -> 48h).
+  claude_risk_guard:
+    enabled: true
+    window_minutes: 60
+    third_party_warning_threshold: 1
+    forbidden_threshold: 1
+    implicit_rate_limit_threshold: 2
+    waf_challenge_threshold: 2
+    cooldown_steps_minutes: [120, 720, 2880]
+
+  # Smooth real user messages on Claude OAuth accounts with RPM-adaptive throttling
+  user_message_queue:
+    mode: "throttle"
+    min_delay_ms: 200
+    max_delay_ms: 1500
+    rpm_threshold: 8
+
   openai_ws:
     enabled: true
     oauth_enabled: true
@@ -171,7 +218,12 @@ log:
 token_refresh:
   enabled: true
   check_interval_minutes: 5
+  # 24h is safe for OpenAI (10-day token); Anthropic uses its dedicated 1h window below.
   refresh_before_expiry_hours: 24.0
+  # CRITICAL for Claude OAuth (8-hour token): refresh 1h before expiry, never every 5 minutes!
+  anthropic_refresh_before_expiry_hours: 1.0
+  # Hard floor between background refreshes of the same account (minutes).
+  min_refresh_interval_minutes: 30
   max_retries: 3
   retry_backoff_seconds: 5
 

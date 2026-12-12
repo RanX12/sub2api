@@ -445,6 +445,11 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 
 	// 只有oauth类型账号可以通过API获取usage（有profile scope）
 	if account.CanGetUsage() {
+		// Claude 防风控：启用被动采样优先时，非显式 force 的查询直接返回被动采样快照，
+		// 避免管理员打开账号列表就高频主动打 /api/oauth/usage。
+		if !forceProbe && IsClaudeOAuthPassiveUsageOnlyEnabled() && account.IsAnthropicOAuthOrSetupToken() {
+			return s.getPassiveUsageForAccount(ctx, account)
+		}
 		var apiResp *ClaudeUsageResponse
 
 		// 1. 检查缓存（成功响应 3 分钟 / 错误响应 1 分钟）
@@ -1833,21 +1838,41 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 
 	var proxyURL string
 	if account.ProxyID != nil && account.Proxy != nil {
+		if IsClaudeOAuthStrictProxyEnabled() && account.IsAnthropicOAuthOrSetupToken() {
+			if !account.Proxy.IsActive() || account.Proxy.IsExpired(time.Now()) {
+				return nil, fmt.Errorf("bound proxy is inactive or expired; refusing direct VPS Claude usage fetch")
+			}
+			if account.IsTLSFingerprintEnabled() && isHTTPSProxyProtocol(account.Proxy.Protocol) {
+				return nil, fmt.Errorf("bound https:// proxy bypasses uTLS; refusing Claude usage fetch")
+			}
+		}
 		proxyURL = account.Proxy.URL()
+	}
+	if IsClaudeOAuthStrictProxyEnabled() && account.IsAnthropicOAuthOrSetupToken() && proxyURL == "" {
+		return nil, fmt.Errorf("Claude OAuth account has no active proxy; refusing direct VPS usage fetch")
 	}
 
 	// 构建完整的选项
+	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
+	if tlsProfile == nil && IsClaudeOAuthTLSDefaultEnabled() && account.IsAnthropicOAuthOrSetupToken() {
+		tlsProfile = &tlsfingerprint.Profile{Name: "Built-in Default (Node.js 24.x)"}
+	}
 	opts := &ClaudeUsageFetchOptions{
 		AccessToken: accessToken,
 		ProxyURL:    proxyURL,
 		AccountID:   account.ID,
-		TLSProfile:  s.tlsFPProfileService.ResolveTLSProfile(account),
+		TLSProfile:  tlsProfile,
 	}
 
-	// 尝试获取缓存的 Fingerprint（包含 User-Agent 等信息）
+	// 尝试获取缓存的 Fingerprint（缓存未命中时回退 PostgreSQL 持久化设备画像）
 	if s.identityCache != nil {
 		if fp, err := s.identityCache.GetFingerprint(ctx, account.ID); err == nil && fp != nil {
 			opts.Fingerprint = fp
+		}
+	}
+	if opts.Fingerprint == nil {
+		if persisted := ExtractPersistedClaudeFingerprint(account); persisted != nil {
+			opts.Fingerprint = persisted
 		}
 	}
 

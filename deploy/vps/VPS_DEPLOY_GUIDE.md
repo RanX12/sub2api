@@ -99,3 +99,77 @@ sudo journalctl -u sub2api -n 80 --no-pager | grep -iE "admin|password|email"
 4. **创建 OpenAI 分组并下发团队 Key**：
    - 创建分组（例如 `openai-team`），把 5~6 个 OpenAI 账号全部加入该分组；
    - 为每位团队成员生成专属 API Key 并绑定到该分组，可按需设置单人并发上限和 5h/7d 额度上限。
+
+---
+
+## 六、Claude OAuth 防封号配置与安全登录指南（二开加强版）
+
+相比 OpenAI，Anthropic 对订阅 OAuth 账号的风控更严格。本二开版已在代码层与 `config.openai-vps.yaml` 中默认开启整套 Claude 防封护栏：
+- **Token 刷新安全隔离**：`anthropic_refresh_before_expiry_hours: 1.0` + `min_refresh_interval_minutes: 30` + 代码层硬封顶，彻底避免与 OpenAI 的 `24h` 窗口冲突导致 Claude 8 小时令牌每 5 分钟循环刷新；
+- **严格一号一静态住宅 IP**：`claude_oauth_strict_proxy: true`、`max_claude_oauth_accounts_per_proxy: 1`；强制校验代理协议必须为 `http://` 或 `socks5://` / `socks5h://`（自动拦截会静默丢失 uTLS 的 `https://` 代理），且在创建/修改/OAuth 授权/刷新 Token/调度/转发/测活/查用量/代理到期全链路禁止回退 VPS 机房 IP；
+- **强制仅放行官方 Claude Code（CLI / VSCode / JetBrains）**：`claude_oauth_strict_official_client: true`，任何第三方客户端（Cursor/OpenCode/普通聊天）或 OpenAI 协议桥接请求在触碰 Claude OAuth 账号前即被拒绝；
+- **OAuth 换取/刷新链路与业务链路同栈 uTLS**：刷新 Token 与 `/v1/messages` 统一使用 Node.js 24.x uTLS，彻底移除 `ImpersonateChrome` 与 `axios` UA 冲突；
+- **持久化异构设备画像（落 PostgreSQL）**：每个账号拥有独立且永久固化的 `device_id` + `OS/Arch/Runtime`，Redis 重启/48MB 淘汰不丢指纹，且锁死 OS/Arch 防止团队多人跨平台请求导致漂移；
+- **旁路清洗与 403/风险阶梯熔断**：默认禁用高危 `CookieAuth`、取消 Claude 403 同号重试 5 次、默认纯被动采样用量、`/v1/messages/count_tokens` 走本地估算、测试连接复用持久化设备画像与真实计费归因块、触发第三方警告/隐式 429/WAF 时自动按 `2h → 12h → 48h` 阶梯冷冻。
+
+### 两种推荐登录方式（严禁使用 CookieAuth）
+
+1. **方式 A（最推荐）：干净住宅环境原生 CLI 登录 → 一键导入凭证与设备画像**
+   - 在挂有**该账号专属静态住宅代理**的机器/容器/虚拟机上，使用官方原版 Claude Code 执行 `claude /login` 完成登录；
+   - 登录后官方 CLI 会在本地生成 `~/.claude/.credentials.json`（含 `accessToken`/`refreshToken`/`expiresAt`）与 `~/.claude.json`（含原生 `userID` 设备 ID 与 `oauthAccount`）；
+   - 调用二开新增的管理端导入接口 `POST /api/v1/admin/accounts/import-claude-credentials`（需先在后台录好对应的 `proxy_id`）：
+     ```json
+     {
+       "name": "claude-max-01",
+       "proxy_id": 12,
+       "group_ids": [2],
+       "credentials_json": "<粘贴 ~/.claude/.credentials.json 原文>",
+       "claude_json": "<粘贴 ~/.claude.json 原文>",
+       "device_os": "MacOS",
+       "device_arch": "arm64"
+     }
+     ```
+   - 导入后，Sub2API 将直接继承该次官方登录的同一个 `device_id`、`account_uuid`、`OS/Arch` 与同一条静态住宅 IP，实现**登录态与运行态 100% 同源**。
+2. **方式 B（标准网页授权）：严格同 IP 代理的 PKCE OAuth**
+   - 在 Sub2API 后台先选好该账号专属的静态住宅代理 → 点「生成授权链接」；
+   - **必须在挂着同一条静态住宅代理的指纹浏览器/独立浏览器 Profile 中**打开链接完成登录与授权；
+   - 复制回调的 `code#state` 回填给 Sub2API（Sub2API 通过同一条住宅代理完成 Token 换取）。
+
+### 后台分组与额度刹车建议
+
+- 创建专属 Claude 分组（如 `claude-cc-team`），开启 **「仅限 Claude Code」**（与全局 `claude_oauth_strict_official_client: true` 双重保险）；
+- 在后台 **系统设置 → 账号调度阈值** 中，为 Anthropic 配置软刹车：**5h 窗口 80%~85%、7d 窗口 85%~90%** 提前暂停调度，避免次次打满 100% 撞 429；
+- 新号前 3~7 天保持默认保守并发 `1`、低频正常开发使用，再按需微调。
+
+---
+
+## 七、团队成员本地 Claude Code（CLI / VSCode / JetBrains）标准配置
+
+所有团队成员本地都**只配置 Sub2API 的中转地址与团队 API Key**，不要在个人电脑上直接登录共享的 Claude 订阅账号，并按以下要求配置客户端：
+
+1. **配置 `~/.claude/settings.json`**（指向 Sub2API + 关闭遥测与静默自动更新）：
+   ```json
+   {
+     "env": {
+       "ANTHROPIC_BASE_URL": "https://你的域名",
+       "ANTHROPIC_AUTH_TOKEN": "sk-你的Sub2API团队Key",
+       "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+       "DISABLE_TELEMETRY": "1",
+       "DISABLE_ERROR_REPORTING": "1",
+       "DISABLE_AUTOUPDATER": "1",
+       "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1"
+     }
+   }
+   ```
+   - **关闭遥测/错误上报/非必要流量**：防止本地 Claude Code 绕过 `ANTHROPIC_BASE_URL` 直接从成员本地/国内 IP 向 Anthropic / Statsig / Sentry 上报遥测；
+   - **关闭静默自动更新（`DISABLE_AUTOUPDATER=1`）**：防止直连官方更新源或个别成员突然升到不兼容版本；**注意不要永久不升级**，建议管理员每 **1~2 周统一测试并通知全员手动升级一次**，与 Sub2API 自动同步的 CLI 版本基线保持接近；
+   - **重要红线**：**切勿**设置 `CLAUDE_CODE_ATTRIBUTION_HEADER=0`！官方 `x-anthropic-billing-header` 归因头是 Anthropic 识别正版 Claude Code 一方流量的核心信号，禁用会导致被网关或上游判为第三方客户端。
+2. **配置 `~/.claude.json` 跳过首次登录引导**：
+   ```json
+   {
+     "hasCompletedOnboarding": true
+   }
+   ```
+   - 避免成员首次启动 CLI 或 VSCode / JetBrains 插件时弹出官方浏览器 OAuth 登录向导。
+3. **VSCode / JetBrains 官方 Claude Code 插件**：
+   - 插件会直接复用 `~/.claude/settings.json` 与 `~/.claude.json` 中的环境变量和引导状态，配置完成后重启 IDE 即可生效。

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -118,6 +119,21 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	if account.Platform == PlatformAntigravity || account.Platform == PlatformGemini {
 		s.countTokensError(c, http.StatusNotFound, "not_found_error", "count_tokens endpoint is not supported for this platform")
 		return nil
+	}
+
+	// Claude OAuth 本地 count_tokens 估算（开启后不再额外打上游，减少风控暴露面）
+	if s.cfg != nil && s.cfg.Gateway.ClaudeOAuthLocalCountTokens && account != nil && account.IsAnthropicOAuthOrSetupToken() {
+		estimated, err := estimateAnthropicCountTokensLocally(body)
+		if err != nil {
+			s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+			return fmt.Errorf("count_tokens: estimate input tokens locally: %w", err)
+		}
+		c.JSON(http.StatusOK, gin.H{"input_tokens": estimated})
+		return nil
+	}
+	if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
+		s.countTokensError(c, http.StatusServiceUnavailable, "api_error", "Claude OAuth account lacks an active uTLS-compatible residential proxy")
+		return fmt.Errorf("claude oauth strict proxy blocked account %d", account.ID)
 	}
 
 	// 多协议 API Key 供应商（国产厂商、聚合平台、Ollama Cloud）的 Anthropic 兼容层均未
@@ -531,7 +547,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	}
 	var ctFingerprint *Fingerprint
 	if account.IsOAuth() && s.identityService != nil {
-		fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, clientHeaders)
+		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, clientHeaders)
 		if err == nil {
 			ctFingerprint = fp
 			if !ctEnableMPT {

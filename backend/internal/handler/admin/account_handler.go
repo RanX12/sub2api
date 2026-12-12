@@ -2568,6 +2568,52 @@ func (h *OAuthHandler) SetupTokenCookieAuth(c *gin.Context) {
 	response.Success(c, tokenInfo)
 }
 
+// ImportNativeClaudeAccount creates an Anthropic OAuth/SetupToken account directly
+// from official Claude Code CLI login files (~/.claude/.credentials.json + optional ~/.claude.json),
+// preserving the authentic device_id, account_uuid, and workstation OS/Arch/Runtime profile.
+// POST /api/v1/admin/accounts/import-claude-credentials
+func (h *AccountHandler) ImportNativeClaudeAccount(c *gin.Context) {
+	var req service.NativeClaudeCredentialsImportInput
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+
+	parsed, err := service.ParseNativeClaudeCredentialsImport(&req)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		if parsed.Email != "" {
+			name = "Claude " + parsed.Email
+		} else {
+			name = "Claude Native OAuth"
+		}
+	}
+
+	account, err := h.adminService.CreateAccount(c.Request.Context(), &service.CreateAccountInput{
+		Name:        name,
+		Notes:       req.Notes,
+		Platform:    service.PlatformAnthropic,
+		Type:        parsed.AccountType,
+		Credentials: parsed.Credentials,
+		Extra:       parsed.Extra,
+		ProxyID:     req.ProxyID,
+		Concurrency: req.Concurrency,
+		Priority:    req.Priority,
+		GroupIDs:    req.GroupIDs,
+	})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+}
+
 // GetUsage handles getting account usage information
 // GET /api/v1/admin/accounts/:id/usage?source=passive|active&force=true
 func (h *AccountHandler) GetUsage(c *gin.Context) {

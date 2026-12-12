@@ -31,6 +31,7 @@ type RateLimitService struct {
 	settingService        *SettingService
 	tokenCacheInvalidator TokenCacheInvalidator
 	runtimeBlocker        AccountRuntimeBlocker
+	claudeRiskGuard       *ClaudeRiskGuard
 	// ollamaCloudUsageProbe is the optional Ollama Cloud usage probe scheduler
 	// injected via SetOllamaCloudUsageProbeScheduler. See
 	// ratelimit_service_ollama_429.go for how real-Ollama 429s schedule an async
@@ -98,7 +99,7 @@ const (
 
 // NewRateLimitService 创建RateLimitService实例
 func NewRateLimitService(accountRepo AccountRepository, usageRepo UsageLogRepository, cfg *config.Config, geminiQuotaService *GeminiQuotaService, tempUnschedCache TempUnschedCache) *RateLimitService {
-	return &RateLimitService{
+	svc := &RateLimitService{
 		accountRepo:        accountRepo,
 		usageRepo:          usageRepo,
 		cfg:                cfg,
@@ -106,6 +107,8 @@ func NewRateLimitService(accountRepo AccountRepository, usageRepo UsageLogReposi
 		tempUnschedCache:   tempUnschedCache,
 		usageCache:         make(map[int64]*geminiUsageCacheEntry),
 	}
+	svc.claudeRiskGuard = NewClaudeRiskGuard(cfg, accountRepo, nil)
+	return svc
 }
 
 // SetTimeoutCounterCache 设置超时计数器缓存（可选依赖）
@@ -134,6 +137,17 @@ func (s *RateLimitService) SetTokenCacheInvalidator(invalidator TokenCacheInvali
 
 func (s *RateLimitService) SetAccountRuntimeBlocker(blocker AccountRuntimeBlocker) {
 	s.runtimeBlocker = blocker
+	if s.claudeRiskGuard != nil {
+		s.claudeRiskGuard.runtimeBlocker = blocker
+	}
+}
+
+// RecordClaudeSuccess notifies the passive Claude risk guard that an account
+// completed a healthy request, allowing its graduated cooling stage to decay.
+func (s *RateLimitService) RecordClaudeSuccess(account *Account) {
+	if s != nil && s.claudeRiskGuard != nil {
+		s.claudeRiskGuard.RecordSuccess(account)
+	}
 }
 
 func (s *RateLimitService) IsOpenAIAdvancedSchedulerStickyWeightedEnabled(ctx context.Context) bool {
@@ -447,6 +461,14 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			msg := "Identity verification required (400): " + upstreamMsg
 			s.handleAuthError(ctx, account, msg)
 			shouldDisable = true
+		} else if account.Platform == PlatformAnthropic {
+			if banLabel, isBan := isClaudeFatalBanMessage(upstreamMsg, responseBody); isBan {
+				msg := banLabel + " (400): " + upstreamMsg
+				s.handleAuthError(ctx, account, msg)
+				shouldDisable = true
+			} else if isClaudeThirdPartyWarning(responseBody) && s.claudeRiskGuard != nil {
+				s.claudeRiskGuard.RecordSignal(ctx, account, claudeRiskSignalThirdPartyWarning, upstreamMsg)
+			}
 		}
 		// 其他 400 错误（如参数问题）不处理，不禁用账号
 	case 401:
@@ -1047,6 +1069,26 @@ func (s *RateLimitService) handle403(ctx context.Context, account *Account, upst
 	if account.Platform == PlatformOpenAI || account.IsMultiProtocolAPIKey() {
 		return s.handleOpenAI403(ctx, account, upstreamMsg, responseBody)
 	}
+	if account.Platform == PlatformAnthropic && account.IsAnthropicOAuthOrSetupToken() {
+		if banLabel, isBan := isClaudeFatalBanMessage(upstreamMsg, responseBody); isBan {
+			msg := buildForbiddenErrorMessage(banLabel+" (403):", upstreamMsg, responseBody, "account suspended or banned")
+			s.handleAuthError(ctx, account, msg)
+			return true
+		}
+		if s.claudeRiskGuard != nil && s.claudeRiskGuard.isEnabled() {
+			if isClaudeWAFChallenge403(responseBody) {
+				cooled := s.claudeRiskGuard.RecordSignal(ctx, account, claudeRiskSignalWAFChallenge, upstreamMsg)
+				slog.Warn("claude_403_waf_challenge_detected", "account_id", account.ID, "cooled", cooled, "upstream_message", upstreamMsg)
+				return cooled
+			}
+			if isClaudeThirdPartyWarning(responseBody) {
+				s.claudeRiskGuard.RecordSignal(ctx, account, claudeRiskSignalThirdPartyWarning, upstreamMsg)
+				return true
+			}
+			s.claudeRiskGuard.RecordSignal(ctx, account, claudeRiskSignalForbidden, upstreamMsg)
+			return true
+		}
+	}
 	// 非 Antigravity 平台：保持原有行为
 	msg := buildForbiddenErrorMessage(
 		"Access forbidden (403):",
@@ -1360,6 +1402,15 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 				"account_id", account.ID,
 				"platform", account.Platform,
 				"reason", "no rate limit reset time in headers, likely not a real rate limit")
+			if s.claudeRiskGuard != nil && s.claudeRiskGuard.isEnabled() && account.IsAnthropicOAuthOrSetupToken() {
+				if isClaudeThirdPartyWarning(responseBody) {
+					if s.claudeRiskGuard.RecordSignal(ctx, account, claudeRiskSignalThirdPartyWarning, extractUpstreamErrorMessage(responseBody)) {
+						return
+					}
+				} else if s.claudeRiskGuard.RecordSignal(ctx, account, claudeRiskSignalImplicitRateLimit, extractUpstreamErrorMessage(responseBody)) {
+					return
+				}
+			}
 			s.apply429FallbackRateLimit(ctx, account, "anthropic_no_reset_time")
 			return
 		}

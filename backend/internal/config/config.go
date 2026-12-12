@@ -730,6 +730,12 @@ type TokenRefreshConfig struct {
 	CheckIntervalMinutes int `mapstructure:"check_interval_minutes"`
 	// 提前刷新时间（小时），在token过期前多久开始刷新
 	RefreshBeforeExpiryHours float64 `mapstructure:"refresh_before_expiry_hours"`
+	// Anthropic/Claude 平台专属提前刷新时间（小时）。
+	// Claude access_token 有效期仅 8h；若全局 refresh_before_expiry_hours 为 24h（适配 OpenAI 10 天令牌），
+	// 未单独配置本项时后台刷新会自动封顶保护，避免每 5 分钟循环刷新触发风控。
+	AnthropicRefreshBeforeExpiryHours float64 `mapstructure:"anthropic_refresh_before_expiry_hours"`
+	// 同一账号后台自动刷新的最小间隔（分钟），防止异常配置导致高频刷 token。
+	MinRefreshIntervalMinutes int `mapstructure:"min_refresh_interval_minutes"`
 	// 最大重试次数
 	MaxRetries int `mapstructure:"max_retries"`
 	// 重试退避基础时间（秒）
@@ -1155,6 +1161,37 @@ type GatewayConfig struct {
 	OpenAIOAuthRequestJitterMaxMs int `mapstructure:"openai_oauth_request_jitter_max_ms"`
 	// OpenAIDegradationGuard: OpenAI OAuth 被动降智/风控信号检测与阶梯自动冷冻配置。
 	OpenAIDegradationGuard GatewayOpenAIDegradationGuardConfig `mapstructure:"openai_degradation_guard"`
+
+	// --- Claude/Anthropic OAuth 防封号纵深守卫配置（Fork Custom） ---
+	// ClaudeOAuthStrictProxy: 强制 Anthropic OAuth/SetupToken 账号必须绑定活跃未过期代理（且禁止回退机房直连）。
+	ClaudeOAuthStrictProxy bool `mapstructure:"claude_oauth_strict_proxy"`
+	// MaxClaudeOAuthAccountsPerProxy: 单个代理允许绑定的 Anthropic OAuth/SetupToken 账号上限（0 表示不限制，建议 1 实现一号一 IP）。
+	MaxClaudeOAuthAccountsPerProxy int `mapstructure:"max_claude_oauth_accounts_per_proxy"`
+	// ClaudeOAuthDisableCookieAuth: 禁用高危的 sessionKey CookieAuth 登录入口（仅允许标准 PKCE OAuth 或原生凭证导入）。
+	ClaudeOAuthDisableCookieAuth bool `mapstructure:"claude_oauth_disable_cookie_auth"`
+	// ClaudeOAuthStrictOfficialClient: 严格仅放行官方 Claude Code（CLI / VSCode / JetBrains 插件）流量进入 Claude OAuth 账号，拒绝第三方伪装。
+	ClaudeOAuthStrictOfficialClient bool `mapstructure:"claude_oauth_strict_official_client"`
+	// ClaudeOAuthDefaultConcurrency: 新建 Claude OAuth 账号时的默认保守并发上限（0 表示沿用原默认，建议 1~2）。
+	ClaudeOAuthDefaultConcurrency int `mapstructure:"claude_oauth_default_concurrency"`
+	// ClaudeOAuthDefaultMaxSessions: 新建 Claude OAuth 账号时的默认最大并发会话数（0 表示不限制，建议 2）。
+	ClaudeOAuthDefaultMaxSessions int `mapstructure:"claude_oauth_default_max_sessions"`
+	// ClaudeOAuthDefaultBaseRPM: 新建 Claude OAuth 账号时的默认基础 RPM 限流（0 表示不限制，建议 12）。
+	ClaudeOAuthDefaultBaseRPM int `mapstructure:"claude_oauth_default_base_rpm"`
+	// ClaudeOAuthTLSFingerprintEnabled: 新建 Claude OAuth 账号默认开启 uTLS 指纹伪装（同时阻止静默丢指纹的 https:// 代理）。
+	ClaudeOAuthTLSFingerprintEnabled bool `mapstructure:"claude_oauth_tls_fingerprint_enabled"`
+	// ClaudeOAuthRequestJitterMaxMs: Claude OAuth 上游请求前随机微抖动毫秒数上限（0 表示关闭，建议 150~250ms）。
+	ClaudeOAuthRequestJitterMaxMs int `mapstructure:"claude_oauth_request_jitter_max_ms"`
+	// ClaudeOAuthDisable403Retry: 禁止对 Claude OAuth 的 403 错误做同号重试（防止 10 秒内重砸 5 次加速封号）。
+	ClaudeOAuthDisable403Retry bool `mapstructure:"claude_oauth_disable_403_retry"`
+	// ClaudeOAuthPassiveUsageOnly: 默认仅用被动响应头采样 Claude 用量，除非显式 force=true，否则不主动打 /api/oauth/usage。
+	ClaudeOAuthPassiveUsageOnly bool `mapstructure:"claude_oauth_passive_usage_only"`
+	// ClaudeOAuthLocalCountTokens: 对 Claude OAuth 的 /v1/messages/count_tokens 走本地估算，减少多余上游请求。
+	ClaudeOAuthLocalCountTokens bool `mapstructure:"claude_oauth_local_count_tokens"`
+	// ClaudeOAuthPersistentIdentity: 将 Claude 账号的 device_id 与异构 OS/Arch/Runtime 画像持久化到 PostgreSQL 并锁死，防止 Redis 淘汰突变或多人请求漂移。
+	ClaudeOAuthPersistentIdentity bool `mapstructure:"claude_oauth_persistent_identity"`
+	// ClaudeRiskGuard: Claude OAuth 被动风控信号分型检测与阶梯冷冻配置。
+	ClaudeRiskGuard GatewayClaudeRiskGuardConfig `mapstructure:"claude_risk_guard"`
+
 	// ImageConcurrency: 图片生成独立并发限制配置（默认关闭）
 	ImageConcurrency ImageConcurrencyConfig `mapstructure:"image_concurrency"`
 
@@ -1343,6 +1380,18 @@ type GatewayOpenAIDegradationGuardConfig struct {
 	RateLimitThreshold     int   `mapstructure:"rate_limit_threshold"`
 	ForbiddenThreshold     int   `mapstructure:"forbidden_threshold"`
 	CooldownStepsMinutes   []int `mapstructure:"cooldown_steps_minutes"`
+}
+
+// GatewayClaudeRiskGuardConfig controls passive anti-ban risk signal tracking
+// and graduated auto-cooling for Claude/Anthropic OAuth subscription accounts.
+type GatewayClaudeRiskGuardConfig struct {
+	Enabled                    bool  `mapstructure:"enabled"`
+	WindowMinutes              int   `mapstructure:"window_minutes"`
+	ThirdPartyWarningThreshold int   `mapstructure:"third_party_warning_threshold"`
+	ForbiddenThreshold         int   `mapstructure:"forbidden_threshold"`
+	ImplicitRateLimitThreshold int   `mapstructure:"implicit_rate_limit_threshold"`
+	WAFChallengeThreshold      int   `mapstructure:"waf_challenge_threshold"`
+	CooldownStepsMinutes       []int `mapstructure:"cooldown_steps_minutes"`
 }
 
 // UserMessageQueueConfig 用户消息串行队列配置
@@ -2682,6 +2731,26 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_degradation_guard.rate_limit_threshold", 4)
 	viper.SetDefault("gateway.openai_degradation_guard.forbidden_threshold", 2)
 	viper.SetDefault("gateway.openai_degradation_guard.cooldown_steps_minutes", []int{60, 720, 2880})
+	viper.SetDefault("gateway.claude_oauth_strict_proxy", false)
+	viper.SetDefault("gateway.max_claude_oauth_accounts_per_proxy", 0)
+	viper.SetDefault("gateway.claude_oauth_disable_cookie_auth", false)
+	viper.SetDefault("gateway.claude_oauth_strict_official_client", false)
+	viper.SetDefault("gateway.claude_oauth_default_concurrency", 0)
+	viper.SetDefault("gateway.claude_oauth_default_max_sessions", 0)
+	viper.SetDefault("gateway.claude_oauth_default_base_rpm", 0)
+	viper.SetDefault("gateway.claude_oauth_tls_fingerprint_enabled", false)
+	viper.SetDefault("gateway.claude_oauth_request_jitter_max_ms", 0)
+	viper.SetDefault("gateway.claude_oauth_disable_403_retry", false)
+	viper.SetDefault("gateway.claude_oauth_passive_usage_only", false)
+	viper.SetDefault("gateway.claude_oauth_local_count_tokens", false)
+	viper.SetDefault("gateway.claude_oauth_persistent_identity", false)
+	viper.SetDefault("gateway.claude_risk_guard.enabled", false)
+	viper.SetDefault("gateway.claude_risk_guard.window_minutes", 60)
+	viper.SetDefault("gateway.claude_risk_guard.third_party_warning_threshold", 1)
+	viper.SetDefault("gateway.claude_risk_guard.forbidden_threshold", 1)
+	viper.SetDefault("gateway.claude_risk_guard.implicit_rate_limit_threshold", 2)
+	viper.SetDefault("gateway.claude_risk_guard.waf_challenge_threshold", 2)
+	viper.SetDefault("gateway.claude_risk_guard.cooldown_steps_minutes", []int{120, 720, 2880})
 	// Grok free-tier local soft gate (scheduler-only; admin QueryQuota does not use this).
 	// Enabled by default because free detection requires an explicit free tier marker.
 	viper.SetDefault("gateway.grok.free_quota_soft_gate_enabled", true)
@@ -2788,6 +2857,8 @@ func setDefaults() {
 	viper.SetDefault("token_refresh.enabled", true)
 	viper.SetDefault("token_refresh.check_interval_minutes", 5)        // 每5分钟检查一次
 	viper.SetDefault("token_refresh.refresh_before_expiry_hours", 0.5) // 提前30分钟刷新（适配Google 1小时token）
+	viper.SetDefault("token_refresh.anthropic_refresh_before_expiry_hours", 0.0)
+	viper.SetDefault("token_refresh.min_refresh_interval_minutes", 0)
 	viper.SetDefault("token_refresh.max_retries", 3)                   // 最多重试3次
 	viper.SetDefault("token_refresh.retry_backoff_seconds", 2)         // 重试退避基础2秒
 	viper.SetDefault("token_refresh.candidate_page_size", 200)
@@ -3821,6 +3892,42 @@ func (c *Config) Validate() error {
 	for _, step := range c.Gateway.OpenAIDegradationGuard.CooldownStepsMinutes {
 		if step <= 0 {
 			return fmt.Errorf("gateway.openai_degradation_guard.cooldown_steps_minutes entries must be positive")
+		}
+	}
+	if c.TokenRefresh.AnthropicRefreshBeforeExpiryHours < 0 {
+		return fmt.Errorf("token_refresh.anthropic_refresh_before_expiry_hours must be non-negative")
+	}
+	if c.TokenRefresh.AnthropicRefreshBeforeExpiryHours > 4 {
+		return fmt.Errorf("token_refresh.anthropic_refresh_before_expiry_hours must be <= 4 (Claude OAuth access tokens expire in 8h)")
+	}
+	if c.TokenRefresh.MinRefreshIntervalMinutes < 0 {
+		return fmt.Errorf("token_refresh.min_refresh_interval_minutes must be non-negative")
+	}
+	if c.Gateway.MaxClaudeOAuthAccountsPerProxy < 0 {
+		return fmt.Errorf("gateway.max_claude_oauth_accounts_per_proxy must be non-negative")
+	}
+	if c.Gateway.ClaudeOAuthDefaultConcurrency < 0 {
+		return fmt.Errorf("gateway.claude_oauth_default_concurrency must be non-negative")
+	}
+	if c.Gateway.ClaudeOAuthDefaultMaxSessions < 0 {
+		return fmt.Errorf("gateway.claude_oauth_default_max_sessions must be non-negative")
+	}
+	if c.Gateway.ClaudeOAuthDefaultBaseRPM < 0 {
+		return fmt.Errorf("gateway.claude_oauth_default_base_rpm must be non-negative")
+	}
+	if c.Gateway.ClaudeOAuthRequestJitterMaxMs < 0 {
+		return fmt.Errorf("gateway.claude_oauth_request_jitter_max_ms must be non-negative")
+	}
+	if c.Gateway.ClaudeRiskGuard.WindowMinutes < 0 ||
+		c.Gateway.ClaudeRiskGuard.ThirdPartyWarningThreshold < 0 ||
+		c.Gateway.ClaudeRiskGuard.ForbiddenThreshold < 0 ||
+		c.Gateway.ClaudeRiskGuard.ImplicitRateLimitThreshold < 0 ||
+		c.Gateway.ClaudeRiskGuard.WAFChallengeThreshold < 0 {
+		return fmt.Errorf("gateway.claude_risk_guard thresholds and window_minutes must be non-negative")
+	}
+	for _, step := range c.Gateway.ClaudeRiskGuard.CooldownStepsMinutes {
+		if step <= 0 {
+			return fmt.Errorf("gateway.claude_risk_guard.cooldown_steps_minutes entries must be positive")
 		}
 	}
 	weights := c.Gateway.OpenAIWS.SchedulerScoreWeights

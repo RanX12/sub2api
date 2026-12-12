@@ -47,12 +47,20 @@ func (r *ClaudeTokenRefresher) CanRefresh(account *Account) bool {
 	return account.Platform == PlatformAnthropic && account.IsOAuth()
 }
 
+// claudeMaxSafeRefreshWindow bounds how early an 8-hour Claude OAuth access token
+// may be proactively refreshed. Prevents a large global refresh_before_expiry_hours
+// (e.g. 24h for 10-day OpenAI tokens) from causing a 5-minute infinite refresh loop.
+const claudeMaxSafeRefreshWindow = 2 * time.Hour
+
 // NeedsRefresh 检查token是否需要刷新
-// 基于 expires_at 字段判断是否在刷新窗口内
+// 基于 expires_at 字段判断是否在刷新窗口内，并对超过安全上限的全局窗口自动封顶。
 func (r *ClaudeTokenRefresher) NeedsRefresh(account *Account, refreshWindow time.Duration) bool {
 	expiresAt := account.GetCredentialAsTime("expires_at")
 	if expiresAt == nil {
 		return false
+	}
+	if refreshWindow > 4*time.Hour {
+		refreshWindow = claudeMaxSafeRefreshWindow
 	}
 	return time.Until(*expiresAt) < refreshWindow
 }

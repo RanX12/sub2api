@@ -168,6 +168,131 @@ func NewIdentityService(cache IdentityCache) *IdentityService {
 	return &IdentityService{cache: cache}
 }
 
+// GetOrCreateFingerprintForAccount resolves an account's fingerprint with
+// persistent PostgreSQL device-profile hydration and OS/Arch/Runtime lock for
+// Claude OAuth accounts (surviving Redis evictions/restarts without rotating
+// device_id or letting multi-user headers drift OS/Arch/Runtime).
+func (s *IdentityService) GetOrCreateFingerprintForAccount(ctx context.Context, account *Account, headers http.Header) (*Fingerprint, error) {
+	if account == nil {
+		return nil, fmt.Errorf("account is nil")
+	}
+	if !account.IsAnthropicOAuthOrSetupToken() {
+		return s.GetOrCreateFingerprint(ctx, account.ID, headers)
+	}
+
+	persisted := ExtractPersistedClaudeFingerprint(account)
+	locked := IsClaudeFingerprintLocked(account)
+	clientUA := strings.TrimSpace(headers.Get("User-Agent"))
+	uaAcceptable := isAcceptableFingerprintUserAgent(clientUA)
+
+	cached, err := s.cache.GetFingerprint(ctx, account.ID)
+	if err == nil && cached != nil {
+		needWrite := false
+
+		// Keep DB persisted device_id & locked OS/Arch/Runtime authoritative over Redis.
+		if persisted != nil {
+			if persisted.ClientID != "" && cached.ClientID != persisted.ClientID {
+				cached.ClientID = persisted.ClientID
+				needWrite = true
+			}
+			if locked {
+				if persisted.StainlessOS != "" && cached.StainlessOS != persisted.StainlessOS {
+					cached.StainlessOS = persisted.StainlessOS
+					needWrite = true
+				}
+				if persisted.StainlessArch != "" && cached.StainlessArch != persisted.StainlessArch {
+					cached.StainlessArch = persisted.StainlessArch
+					needWrite = true
+				}
+				if persisted.StainlessRuntime != "" && cached.StainlessRuntime != persisted.StainlessRuntime {
+					cached.StainlessRuntime = persisted.StainlessRuntime
+					needWrite = true
+				}
+				if persisted.StainlessRuntimeVersion != "" && cached.StainlessRuntimeVersion != persisted.StainlessRuntimeVersion {
+					cached.StainlessRuntimeVersion = persisted.StainlessRuntimeVersion
+					needWrite = true
+				}
+				if persisted.StainlessPackageVersion != "" && cached.StainlessPackageVersion != persisted.StainlessPackageVersion {
+					cached.StainlessPackageVersion = persisted.StainlessPackageVersion
+					needWrite = true
+				}
+			}
+		}
+
+		if !uaAcceptable && clientUA != "" && isNewerVersion(clientUA, cached.UserAgent) {
+			logger.LegacyPrintf("service.identity",
+				"Rejected fingerprint user-agent for account %d: %q (malformed or implausible version)",
+				account.ID, clientUA)
+		}
+
+		if !isAcceptableFingerprintUserAgent(cached.UserAgent) {
+			poisoned := cached.UserAgent
+			if uaAcceptable {
+				if locked {
+					cached.UserAgent = clientUA
+				} else {
+					mergeHeadersIntoFingerprint(cached, headers)
+				}
+			} else {
+				cached.UserAgent = defaultFingerprint().UserAgent
+			}
+			needWrite = true
+			logger.LegacyPrintf("service.identity",
+				"Replaced malformed cached fingerprint for account %d: %q -> %q",
+				account.ID, poisoned, cached.UserAgent)
+		} else if uaAcceptable && isNewerVersion(clientUA, cached.UserAgent) {
+			if locked {
+				// Locked device profile: only upgrade CLI version, never drift OS/Arch/Runtime.
+				cached.UserAgent = clientUA
+			} else {
+				mergeHeadersIntoFingerprint(cached, headers)
+			}
+			needWrite = true
+			logger.LegacyPrintf("service.identity", "Updated fingerprint for account %d: %s (locked=%v)", account.ID, clientUA, locked)
+		}
+
+		if flooredUA, changed := floorClaudeCLIUserAgentVersion(cached.UserAgent); changed {
+			cached.UserAgent = flooredUA
+			needWrite = true
+		}
+
+		if !needWrite && time.Since(time.Unix(cached.UpdatedAt, 0)) > 24*time.Hour {
+			needWrite = true
+		}
+		if needWrite {
+			cached.UpdatedAt = time.Now().Unix()
+			if setErr := s.cache.SetFingerprint(ctx, account.ID, cached); setErr != nil {
+				logger.LegacyPrintf("service.identity", "Warning: failed to refresh fingerprint for account %d: %v", account.ID, setErr)
+			}
+		}
+		return cached, nil
+	}
+
+	// Cache miss: hydrate from persisted DB identity if present so Redis restarts
+	// or LRU eviction never rotate device_id or OS/Arch.
+	var fp *Fingerprint
+	if persisted != nil {
+		fp = persisted
+		if uaAcceptable && isNewerVersion(clientUA, fp.UserAgent) {
+			fp.UserAgent = clientUA
+		}
+		if flooredUA, changed := floorClaudeCLIUserAgentVersion(fp.UserAgent); changed {
+			fp.UserAgent = flooredUA
+		}
+	} else {
+		fp = s.createFingerprintFromHeaders(headers)
+		fp.ClientID = generateClientID()
+	}
+	fp.UpdatedAt = time.Now().Unix()
+
+	if setErr := s.cache.SetFingerprint(ctx, account.ID, fp); setErr != nil {
+		logger.LegacyPrintf("service.identity", "Warning: failed to cache fingerprint for account %d: %v", account.ID, setErr)
+	}
+	logger.LegacyPrintf("service.identity", "Hydrated fingerprint for Claude account %d (persisted=%v, locked=%v, os=%s, arch=%s)",
+		account.ID, persisted != nil, locked, fp.StainlessOS, fp.StainlessArch)
+	return fp, nil
+}
+
 // GetOrCreateFingerprint 获取或创建账号的指纹
 // 如果缓存存在，检测user-agent版本，新版本则更新
 // 如果缓存不存在，生成随机ClientID并从请求头创建指纹，然后缓存
