@@ -70,8 +70,14 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
 		}
 		if proxy != nil {
+			if IsOpenAIOAuthStrictProxyEnabled() && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
+				return nil, infraerrors.BadRequest("OPENAI_OAUTH_PROXY_INACTIVE", "selected proxy is inactive or expired")
+			}
 			proxyURL = proxy.URL()
 		}
+	}
+	if IsOpenAIOAuthStrictProxyEnabled() && proxyURL == "" {
+		return nil, infraerrors.BadRequest("OPENAI_OAUTH_PROXY_REQUIRED", "an active residential proxy is required to initiate OpenAI OAuth")
 	}
 
 	// Use default redirect URI if not specified
@@ -151,8 +157,14 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
 		}
 		if proxy != nil {
+			if IsOpenAIOAuthStrictProxyEnabled() && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
+				return nil, infraerrors.BadRequest("OPENAI_OAUTH_PROXY_INACTIVE", "selected proxy is inactive or expired")
+			}
 			proxyURL = proxy.URL()
 		}
+	}
+	if IsOpenAIOAuthStrictProxyEnabled() && proxyURL == "" {
+		return nil, infraerrors.BadRequest("OPENAI_OAUTH_PROXY_REQUIRED", "an active residential proxy is required to exchange OpenAI OAuth code")
 	}
 
 	// Use redirect URI from session or input
@@ -347,9 +359,19 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	var proxyURL string
 	if account.ProxyID != nil && s.proxyRepo != nil {
 		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
-		if err == nil && proxy != nil {
+		if err != nil {
+			if IsOpenAIOAuthStrictProxyEnabled() {
+				return nil, infraerrors.Newf(http.StatusServiceUnavailable, "OPENAI_OAUTH_PROXY_UNAVAILABLE", "failed to load bound proxy for token refresh: %v", err)
+			}
+		} else if proxy != nil {
+			if IsOpenAIOAuthStrictProxyEnabled() && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
+				return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_OAUTH_PROXY_INACTIVE", "bound proxy is inactive or expired; refusing direct VPS token refresh")
+			}
 			proxyURL = proxy.URL()
 		}
+	}
+	if IsOpenAIOAuthStrictProxyEnabled() && proxyURL == "" {
+		return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_OAUTH_PROXY_REQUIRED", "OpenAI OAuth account has no active proxy; refusing direct VPS token refresh")
 	}
 
 	accessToken := account.GetCredential("access_token")

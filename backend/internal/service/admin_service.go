@@ -775,6 +775,9 @@ func NewAdminService(
 	billingService *BillingService,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
 ) AdminService {
+	if cfg != nil {
+		SetOpenAIOAuthStrictProxyEnabled(cfg.Gateway.OpenAIOAuthStrictProxy)
+	}
 	return &adminServiceImpl{
 		cfg:                  cfg,
 		userRepo:             userRepo,

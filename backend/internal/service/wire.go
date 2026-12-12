@@ -254,6 +254,9 @@ func ProvideAccountUsageService(
 		tlsFPProfileService,
 	)
 	service.agentIdentityWS = openAIGatewayService
+	if openAIGatewayService != nil && tlsFPProfileService != nil {
+		openAIGatewayService.SetTLSFingerprintProfileService(tlsFPProfileService)
+	}
 	if opsService != nil {
 		service.opsMonitoring = opsService
 	}

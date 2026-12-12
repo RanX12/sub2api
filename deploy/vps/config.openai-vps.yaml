@@ -1,0 +1,214 @@
+# Sub2API Production Config - Los Angeles Low-RAM VPS (1 GiB RAM, No Docker)
+# Tailored for: 5-6 OpenAI OAuth subscription accounts, small team distribution,
+# private access (no public registration), Cloudflare Tunnel ingress, static residential proxies.
+#
+# Copy to /etc/sub2api/config.yaml (chmod 600, chown sub2api:sub2api).
+
+server:
+  # Bind loopback only — exposed via Cloudflare Tunnel without touching port 443 (used by sui).
+  host: "127.0.0.1"
+  port: 18080
+  mode: "release"
+  enable_server_timing: false
+  # Replace with your actual Cloudflare domain, e.g. "https://api.yourdomain.com"
+  frontend_url: ""
+  read_header_timeout: 10
+  max_header_bytes: 65536
+  idle_timeout: 120
+  # Trust local cloudflared / loopback reverse proxy
+  trusted_proxies:
+    - 127.0.0.1/32
+    - ::1/128
+  # Cap body size to 32 MiB for 1 GiB RAM VPS safety
+  max_request_body_size: 33554432
+  h2c:
+    enabled: true
+    max_concurrent_streams: 32
+    idle_timeout: 75
+
+run_mode: "standard"
+
+security:
+  # Keep false so only local cloudflared / trusted_proxies headers are honored
+  trust_forwarded_ip_for_api_key_acl: false
+
+gateway:
+  min_output_tokens: 128
+  response_header_timeout: 600
+  openai_response_header_timeout: 0
+  # Keep transport error cooldown ON to protect accounts during transient proxy/network issues
+  disable_openai_transport_error_cooldown: false
+  max_body_size: 33554432
+  # CRITICAL on 1 GiB RAM VPS: default is >= 1 GiB! Cap to 64 MiB explicitly.
+  request_body_memory_budget_bytes: 67108864
+  request_body_read_timeout_seconds: 120
+  downstream_write_timeout_seconds: 120
+  text_max_body_size: 16777216
+  upstream_response_read_max_bytes: 8388608
+  models_list_read_max_bytes: 4194304
+  proxy_probe_response_read_max_bytes: 1048576
+
+  # Finest isolation: every (account + static residential proxy) gets its own connection pool
+  connection_pool_isolation: "account_proxy"
+  force_codex_cli: false
+  # Keep official Codex identity & originator normalization ON (prevents load-shed buckets)
+  disable_codex_originator_normalization: false
+  openai_passthrough_allow_timeout_headers: false
+
+  # =========================================================================
+  # OpenAI Subscription Anti-Risk / Anti-Degradation Guardrails (Fork Custom)
+  # =========================================================================
+  # 1) Never allow OpenAI OAuth accounts to connect directly via VPS datacenter IP
+  #    (enforced on create/update, OAuth token refresh, scheduling, and proxy expiry fallback).
+  openai_oauth_strict_proxy: true
+  # 2) Enforce strict "1 account = 1 static residential IP" (raise to 2 only if needed).
+  max_openai_oauth_accounts_per_proxy: 1
+  # 3) Automatically apply Codex fingerprint convergence ("session": 1 device + 1 session + N threads)
+  #    on newly created OpenAI OAuth accounts unless explicitly overridden.
+  openai_oauth_default_fingerprint_mode: "session"
+  # 4) Default conservative concurrency for newly created OpenAI OAuth accounts when omitted.
+  openai_oauth_default_concurrency: 2
+  # 5) Enable uTLS fingerprint spoofing on OpenAI OAuth HTTP transport by default.
+  openai_oauth_tls_fingerprint_enabled: true
+  # 6) Subtle human-like request pacing jitter (0..150ms) before OpenAI OAuth upstream dispatch
+  #    to smooth bursty concurrent requests and reduce 429/risk spikes.
+  openai_oauth_request_jitter_max_ms: 150
+  # 7) Passive degradation/overload auto-cooling circuit (graduated cooling: 60m -> 12h -> 48h).
+  openai_degradation_guard:
+    enabled: true
+    window_minutes: 30
+    silent_refusal_threshold: 2
+    overload_threshold: 3
+    rate_limit_threshold: 4
+    forbidden_threshold: 2
+    cooldown_steps_minutes: [60, 720, 2880]
+
+  openai_ws:
+    enabled: true
+    oauth_enabled: true
+    apikey_enabled: true
+    force_http: false
+    store_disabled_conn_mode: strict
+    store_disabled_force_new_conn: true
+    responses_websockets_v2: true
+    # Low-RAM sized pool for 5-6 accounts
+    max_conns_per_account: 16
+    min_idle_per_account: 1
+    max_idle_per_account: 4
+    dynamic_max_conns_by_account_concurrency_enabled: true
+    oauth_max_conns_factor: 4.0
+    apikey_max_conns_factor: 4.0
+    lb_top_k: 6
+    sticky_session_ttl_seconds: 3600
+    sticky_response_id_ttl_seconds: 3600
+    scheduler_score_weights:
+      priority: 1.0
+      load: 1.2
+      queue: 0.8
+      error_rate: 1.0
+      ttft: 0.5
+      reset: 0.1
+      # Distribute load toward accounts with healthier 7-day quota headroom
+      quota_headroom: 0.35
+      upstream_cost: 0.0
+
+  openai_scheduler:
+    sticky_escape_enabled: true
+    sticky_escape_ttft_ms: 15000
+    sticky_escape_error_rate: 0.4
+
+  openai_http2:
+    enabled: true
+    allow_proxy_fallback_to_http1: true
+    fallback_error_threshold: 2
+    fallback_window_seconds: 60
+    fallback_ttl_seconds: 600
+
+  openai_proxy_stream_circuit:
+    disabled: false
+    failure_threshold: 2
+    window_seconds: 60
+    ttl_seconds: 600
+
+  # Sized for 5-6 accounts on 1 GiB RAM VPS
+  max_idle_conns: 128
+  max_idle_conns_per_host: 16
+  max_conns_per_host: 64
+  idle_conn_timeout_seconds: 90
+  max_upstream_clients: 128
+  client_idle_ttl_seconds: 600
+  concurrency_slot_ttl_minutes: 30
+
+  # CRITICAL for Cloudflare Tunnel / Proxy: keep SSE alive every 10s (well below CF 100s timeout)
+  stream_data_interval_timeout: 180
+  stream_keepalive_interval: 10
+  image_stream_data_interval_timeout: 900
+  image_stream_keepalive_interval: 10
+  max_line_size: 33554432
+  sse_queue_max_bytes: 4194304
+
+  log_upstream_error_body: true
+  log_upstream_error_body_max_bytes: 2048
+  retry_after_max_seconds: 300
+
+  scheduling:
+    sticky_session_max_waiting: 3
+    sticky_session_wait_timeout: 120s
+    fallback_wait_timeout: 30s
+    fallback_max_waiting: 30
+    prefer_soonest_reset: false
+    load_batch_enabled: true
+    load_batch_cache_ttl_ms: 200
+    slot_cleanup_interval: 30s
+
+  tls_fingerprint:
+    enabled: true
+
+log:
+  level: "info"
+  format: "json"
+
+token_refresh:
+  enabled: true
+  check_interval_minutes: 5
+  refresh_before_expiry_hours: 24.0
+  max_retries: 3
+  retry_backoff_seconds: 5
+
+database:
+  host: "127.0.0.1"
+  port: 5432
+  user: "sub2api"
+  password: "CHANGE_ME_DB_PASSWORD"
+  dbname: "sub2api"
+  sslmode: "disable"
+  max_open_conns: 15
+  max_idle_conns: 5
+  conn_max_lifetime_minutes: 30
+  conn_max_idle_time_minutes: 5
+
+redis:
+  host: "127.0.0.1"
+  port: 6379
+  password: ""
+  db: 0
+  dial_timeout_seconds: 5
+  read_timeout_seconds: 3
+  write_timeout_seconds: 3
+  pool_size: 20
+  min_idle_conns: 4
+
+jwt:
+  secret: "CHANGE_ME_JWT_SECRET"
+  expire_hour: 168
+
+totp:
+  encryption_key: "CHANGE_ME_TOTP_KEY"
+
+default:
+  # Small team private distribution: disable public registration in Admin Settings after setup
+  user_concurrency: 2
+  user_balance: 0
+
+update:
+  proxy_url: ""

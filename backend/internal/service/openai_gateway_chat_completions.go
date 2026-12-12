@@ -1170,6 +1170,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 		if !clientDisconnected && !clientOutputStarted {
 			if refusalDetector.IsSilentRefusal() {
+				s.recordOpenAIDegradationSignal(c.Request.Context(), account, openAIDegradationSignalSilentRefusal)
 				return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 			}
 			if len(pendingSSE) > 0 {

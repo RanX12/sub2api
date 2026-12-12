@@ -1140,6 +1140,21 @@ type GatewayConfig struct {
 	OpenAIHTTP2 GatewayOpenAIHTTP2Config `mapstructure:"openai_http2"`
 	// OpenAIProxyStreamCircuit: Responses SSE 代理断流熔断策略。
 	OpenAIProxyStreamCircuit GatewayOpenAIProxyStreamCircuitConfig `mapstructure:"openai_proxy_stream_circuit"`
+	// OpenAIOAuthStrictProxy: 强制 OpenAI OAuth/SetupToken 账号必须绑定有效活跃代理，
+	// 严禁在创建、刷新 Token、调度转发或代理过期时回退到 VPS 机房直连 IP。
+	OpenAIOAuthStrictProxy bool `mapstructure:"openai_oauth_strict_proxy"`
+	// MaxOpenAIOAuthAccountsPerProxy: 单个代理允许绑定的 OpenAI OAuth/SetupToken 账号上限（0 表示不限制，建议设为 1 实现一号一 IP）。
+	MaxOpenAIOAuthAccountsPerProxy int `mapstructure:"max_openai_oauth_accounts_per_proxy"`
+	// OpenAIOAuthDefaultFingerprintMode: 新建 OpenAI OAuth 账号未显式指定指纹收敛模式时的默认值（""|"off"|"device"|"session"|"full"）。
+	OpenAIOAuthDefaultFingerprintMode string `mapstructure:"openai_oauth_default_fingerprint_mode"`
+	// OpenAIOAuthDefaultConcurrency: 新建 OpenAI OAuth 账号未显式指定并发时的默认保守并发上限（0 表示沿用原默认）。
+	OpenAIOAuthDefaultConcurrency int `mapstructure:"openai_oauth_default_concurrency"`
+	// OpenAIOAuthTLSFingerprintEnabled: 是否默认对 OpenAI OAuth 账号启用 uTLS 指纹伪装。
+	OpenAIOAuthTLSFingerprintEnabled bool `mapstructure:"openai_oauth_tls_fingerprint_enabled"`
+	// OpenAIOAuthRequestJitterMaxMs: OpenAI OAuth 上游发车前的最大随机微抖动毫秒数（0 表示关闭，建议 100~200ms 平滑并发突刺）。
+	OpenAIOAuthRequestJitterMaxMs int `mapstructure:"openai_oauth_request_jitter_max_ms"`
+	// OpenAIDegradationGuard: OpenAI OAuth 被动降智/风控信号检测与阶梯自动冷冻配置。
+	OpenAIDegradationGuard GatewayOpenAIDegradationGuardConfig `mapstructure:"openai_degradation_guard"`
 	// ImageConcurrency: 图片生成独立并发限制配置（默认关闭）
 	ImageConcurrency ImageConcurrencyConfig `mapstructure:"image_concurrency"`
 
@@ -1316,6 +1331,18 @@ type GatewayOpenAIProxyStreamCircuitConfig struct {
 	WindowSeconds int `mapstructure:"window_seconds"`
 	// TTLSeconds: 熔断项隔离持续时间（秒）。
 	TTLSeconds int `mapstructure:"ttl_seconds"`
+}
+
+// GatewayOpenAIDegradationGuardConfig controls passive degradation/risk signal tracking
+// and graduated auto-cooling for OpenAI OAuth subscription accounts.
+type GatewayOpenAIDegradationGuardConfig struct {
+	Enabled                bool  `mapstructure:"enabled"`
+	WindowMinutes          int   `mapstructure:"window_minutes"`
+	SilentRefusalThreshold int   `mapstructure:"silent_refusal_threshold"`
+	OverloadThreshold      int   `mapstructure:"overload_threshold"`
+	RateLimitThreshold     int   `mapstructure:"rate_limit_threshold"`
+	ForbiddenThreshold     int   `mapstructure:"forbidden_threshold"`
+	CooldownStepsMinutes   []int `mapstructure:"cooldown_steps_minutes"`
 }
 
 // UserMessageQueueConfig 用户消息串行队列配置
@@ -2642,6 +2669,19 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.failure_threshold", 2)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.window_seconds", 60)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.ttl_seconds", 600)
+	viper.SetDefault("gateway.openai_oauth_strict_proxy", false)
+	viper.SetDefault("gateway.max_openai_oauth_accounts_per_proxy", 0)
+	viper.SetDefault("gateway.openai_oauth_default_fingerprint_mode", "")
+	viper.SetDefault("gateway.openai_oauth_default_concurrency", 0)
+	viper.SetDefault("gateway.openai_oauth_tls_fingerprint_enabled", false)
+	viper.SetDefault("gateway.openai_oauth_request_jitter_max_ms", 0)
+	viper.SetDefault("gateway.openai_degradation_guard.enabled", false)
+	viper.SetDefault("gateway.openai_degradation_guard.window_minutes", 30)
+	viper.SetDefault("gateway.openai_degradation_guard.silent_refusal_threshold", 2)
+	viper.SetDefault("gateway.openai_degradation_guard.overload_threshold", 3)
+	viper.SetDefault("gateway.openai_degradation_guard.rate_limit_threshold", 4)
+	viper.SetDefault("gateway.openai_degradation_guard.forbidden_threshold", 2)
+	viper.SetDefault("gateway.openai_degradation_guard.cooldown_steps_minutes", []int{60, 720, 2880})
 	// Grok free-tier local soft gate (scheduler-only; admin QueryQuota does not use this).
 	// Enabled by default because free detection requires an explicit free tier marker.
 	viper.SetDefault("gateway.grok.free_quota_soft_gate_enabled", true)
@@ -3756,6 +3796,32 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIProxyStreamCircuit.TTLSeconds < 0 {
 		return fmt.Errorf("gateway.openai_proxy_stream_circuit.ttl_seconds must be non-negative")
+	}
+	if c.Gateway.MaxOpenAIOAuthAccountsPerProxy < 0 {
+		return fmt.Errorf("gateway.max_openai_oauth_accounts_per_proxy must be non-negative")
+	}
+	if c.Gateway.OpenAIOAuthDefaultConcurrency < 0 {
+		return fmt.Errorf("gateway.openai_oauth_default_concurrency must be non-negative")
+	}
+	if c.Gateway.OpenAIOAuthRequestJitterMaxMs < 0 {
+		return fmt.Errorf("gateway.openai_oauth_request_jitter_max_ms must be non-negative")
+	}
+	switch strings.TrimSpace(c.Gateway.OpenAIOAuthDefaultFingerprintMode) {
+	case "", "off", "device", "session", "full":
+	default:
+		return fmt.Errorf("gateway.openai_oauth_default_fingerprint_mode must be one of '', 'off', 'device', 'session', 'full'")
+	}
+	if c.Gateway.OpenAIDegradationGuard.WindowMinutes < 0 ||
+		c.Gateway.OpenAIDegradationGuard.SilentRefusalThreshold < 0 ||
+		c.Gateway.OpenAIDegradationGuard.OverloadThreshold < 0 ||
+		c.Gateway.OpenAIDegradationGuard.RateLimitThreshold < 0 ||
+		c.Gateway.OpenAIDegradationGuard.ForbiddenThreshold < 0 {
+		return fmt.Errorf("gateway.openai_degradation_guard thresholds and window_minutes must be non-negative")
+	}
+	for _, step := range c.Gateway.OpenAIDegradationGuard.CooldownStepsMinutes {
+		if step <= 0 {
+			return fmt.Errorf("gateway.openai_degradation_guard.cooldown_steps_minutes entries must be positive")
+		}
 	}
 	weights := c.Gateway.OpenAIWS.SchedulerScoreWeights
 	for _, weight := range []float64{

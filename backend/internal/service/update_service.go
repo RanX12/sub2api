@@ -30,7 +30,6 @@ var (
 const (
 	updateCacheKey = "update_check_cache"
 	updateCacheTTL = 1200 // 20 minutes
-	githubRepo     = "Wei-Shaw/sub2api"
 
 	// Security: allowed download domains for updates
 	allowedDownloadHost = "github.com"
@@ -44,6 +43,22 @@ const (
 	// Fetch a few extra releases so filtering (current/newer/prerelease) still leaves enough candidates
 	rollbackFetchPageSize = 15
 )
+
+// githubRepo identifies the GitHub owner/repo used by online updates and rollback.
+// Can be overridden at build time via:
+// -ldflags "-X github.com/Wei-Shaw/sub2api/internal/service.githubRepo=owner/repo"
+// or at runtime via the UPDATE_GITHUB_REPO environment variable.
+var githubRepo = "RanX12/sub2api"
+
+func resolveUpdateGitHubRepo() string {
+	if envRepo := strings.TrimSpace(os.Getenv("UPDATE_GITHUB_REPO")); envRepo != "" {
+		return envRepo
+	}
+	if repo := strings.TrimSpace(githubRepo); repo != "" {
+		return repo
+	}
+	return "RanX12/sub2api"
+}
 
 // UpdateCache defines cache operations for update service
 type UpdateCache interface {
@@ -363,7 +378,7 @@ func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) e
 // fetchRollbackCandidates fetches recent releases and keeps the newest
 // maxRollbackVersions entries strictly older than the current version.
 func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*GitHubRelease, error) {
-	releases, err := s.githubClient.FetchRecentReleases(ctx, githubRepo, rollbackFetchPageSize)
+	releases, err := s.githubClient.FetchRecentReleases(ctx, resolveUpdateGitHubRepo(), rollbackFetchPageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -400,7 +415,7 @@ func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*GitHubR
 }
 
 func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*UpdateInfo, error) {
-	release, err := s.githubClient.FetchLatestRelease(ctx, githubRepo)
+	release, err := s.githubClient.FetchLatestRelease(ctx, resolveUpdateGitHubRepo())
 	if err != nil {
 		return nil, err
 	}

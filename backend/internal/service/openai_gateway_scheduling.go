@@ -1863,7 +1863,13 @@ func (s *OpenAIGatewayService) filterOpenAIAccountsBySchedulingThreshold(ctx con
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountBlockedBySchedulingThreshold(ctx context.Context, account *Account) bool {
-	if s == nil || s.rateLimitService == nil || account == nil {
+	if s == nil || account == nil {
+		return false
+	}
+	if isOpenAIOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
+		return true
+	}
+	if s.rateLimitService == nil {
 		return false
 	}
 	return s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)

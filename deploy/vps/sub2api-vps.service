@@ -1,0 +1,43 @@
+[Unit]
+Description=Sub2API - OpenAI Subscription Distribution Gateway (Low-RAM VPS)
+Documentation=https://github.com/RanX12/sub2api
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=sub2api
+Group=sub2api
+WorkingDirectory=/opt/sub2api
+ExecStart=/opt/sub2api/sub2api
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+# Hard memory caps for 1 GiB RAM VPS so existing services (sui/magpie/cloudflared) are never starved
+MemoryHigh=260M
+MemoryMax=340M
+OOMScoreAdjust=200
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sub2api
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/sub2api /etc/sub2api /var/log/sub2api
+
+# Runtime tuning for low-memory VPS
+Environment=GIN_MODE=release
+Environment=CONFIG_FILE=/etc/sub2api/config.yaml
+Environment=SERVER_HOST=127.0.0.1
+Environment=SERVER_PORT=18080
+Environment=GOMEMLIMIT=220MiB
+Environment=GOGC=50
+Environment=UPDATE_GITHUB_REPO=RanX12/sub2api
+
+[Install]
+WantedBy=multi-user.target

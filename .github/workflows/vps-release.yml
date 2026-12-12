@@ -1,0 +1,176 @@
+name: VPS Binary Release (No Docker)
+
+on:
+  push:
+    branches:
+      - feat/openai-vps-dist
+    tags:
+      - 'vps-v*'
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (default: vps-latest)'
+        required: false
+        default: 'vps-latest'
+        type: string
+      arch:
+        description: 'Target Linux arch (amd64 or arm64)'
+        required: false
+        default: 'amd64'
+        type: choice
+        options:
+          - amd64
+          - arm64
+
+concurrency:
+  group: vps-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Determine release metadata
+        id: meta
+        shell: bash
+        run: |
+          BASE_VERSION=$(tr -d '[:space:]' < backend/cmd/server/VERSION)
+          SHORT_SHA="${GITHUB_SHA::7}"
+          BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          TARGET_ARCH="${{ inputs.arch || 'amd64' }}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            VERSION="${RELEASE_TAG#vps-}"
+            VERSION="${VERSION#v}"
+            IS_ROLLING="false"
+          elif [[ -n "${{ inputs.tag }}" && "${{ inputs.tag }}" != "vps-latest" ]]; then
+            RELEASE_TAG="${{ inputs.tag }}"
+            VERSION="${RELEASE_TAG#vps-}"
+            VERSION="${VERSION#v}"
+            IS_ROLLING="false"
+          else
+            RELEASE_TAG="vps-latest"
+            VERSION="${BASE_VERSION}-vps.${SHORT_SHA}"
+            IS_ROLLING="true"
+          fi
+
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "arch=${TARGET_ARCH}" >> "$GITHUB_OUTPUT"
+          echo "is_rolling=${IS_ROLLING}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Build embedded frontend
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Build Linux static binary with embedded frontend
+        working-directory: backend
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ steps.meta.outputs.arch }}
+        run: |
+          mkdir -p ../dist-vps
+          LDFLAGS="-s -w \
+            -X main.Version=${{ steps.meta.outputs.version }} \
+            -X main.Commit=${{ steps.meta.outputs.short_sha }} \
+            -X main.Date=${{ steps.meta.outputs.build_date }} \
+            -X main.BuildType=release \
+            -X github.com/Wei-Shaw/sub2api/internal/service.githubRepo=${{ github.repository }}"
+
+          go build -tags=embed -trimpath -ldflags="${LDFLAGS}" -o ../dist-vps/sub2api ./cmd/server
+          chmod +x ../dist-vps/sub2api
+
+      - name: Package tarball and SHA256 checksums
+        working-directory: dist-vps
+        run: |
+          ARCH="${{ steps.meta.outputs.arch }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          ARCHIVE_NAME="sub2api_${VERSION}_linux_${ARCH}.tar.gz"
+          LATEST_ALIAS="sub2api_linux_${ARCH}.tar.gz"
+
+          tar -czf "${ARCHIVE_NAME}" sub2api
+          cp "${ARCHIVE_NAME}" "${LATEST_ALIAS}"
+          sha256sum "${ARCHIVE_NAME}" "${LATEST_ALIAS}" > checksums.txt
+
+          cat checksums.txt
+          ls -lh "${ARCHIVE_NAME}" "${LATEST_ALIAS}" checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_ROLLING: ${{ steps.meta.outputs.is_rolling }}
+          ARCH: ${{ steps.meta.outputs.arch }}
+        run: |
+          NOTES=$(cat <<EOF
+          Automated non-Docker Linux binary build for Los Angeles VPS OpenAI subscription distribution.
+
+          - **Version**: \`${VERSION}\`
+          - **Commit**: \`${GITHUB_SHA}\`
+          - **Arch**: \`linux/${ARCH}\`
+          - **Update on VPS**: \`sudo /opt/sub2api/vps-update.sh ${RELEASE_TAG}\`
+          EOF
+          )
+
+          if [[ "${IS_ROLLING}" == "true" ]]; then
+            # Update rolling tag to point at current commit and refresh release assets
+            git tag -f "${RELEASE_TAG}" "${GITHUB_SHA}"
+            git push -f origin "refs/tags/${RELEASE_TAG}"
+            if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+              gh release delete "${RELEASE_TAG}" --yes
+            fi
+            gh release create "${RELEASE_TAG}" \
+              dist-vps/sub2api_*.tar.gz \
+              dist-vps/checksums.txt \
+              --title "VPS Rolling Build (${VERSION})" \
+              --notes "${NOTES}"
+          else
+            if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+              gh release upload "${RELEASE_TAG}" \
+                dist-vps/sub2api_*.tar.gz \
+                dist-vps/checksums.txt \
+                --clobber
+            else
+              gh release create "${RELEASE_TAG}" \
+                dist-vps/sub2api_*.tar.gz \
+                dist-vps/checksums.txt \
+                --title "Sub2API VPS ${RELEASE_TAG}" \
+                --notes "${NOTES}"
+            fi
+          fi

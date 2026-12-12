@@ -202,6 +202,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	acquireCtx, acquireCancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
 	defer acquireCancel()
 
+	if isOpenAIOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
+		return nil, errOpenAIOAuthStrictProxyBlocked
+	}
+	if err := applyOpenAIOAuthRequestJitter(ctx, s.cfg, account); err != nil {
+		return nil, err
+	}
+
 	lease, err := s.getOpenAIWSConnPool().Acquire(acquireCtx, openAIWSAcquireRequest{
 		Account: account,
 		WSURL:   wsURL,

@@ -958,6 +958,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
+	if isOpenAIOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
+		return errOpenAIOAuthStrictProxyBlocked
+	}
+	if err := applyOpenAIOAuthRequestJitter(ctx, s.cfg, account); err != nil {
+		return err
+	}
 	baseAcquireReq := openAIWSAcquireRequest{
 		Account: account,
 		WSURL:   wsURL,

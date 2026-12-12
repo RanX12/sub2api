@@ -469,6 +469,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	if scanErr == nil && !clientDisconnected && !clientOutputStarted {
 		if refusalDetector.IsSilentRefusal() {
+			s.recordOpenAIDegradationSignal(c.Request.Context(), account, openAIDegradationSignalSilentRefusal)
 			return nil, newOpenAISilentRefusalFailoverError(c, account, requestID)
 		}
 		if len(pendingLines) > 0 {

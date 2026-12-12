@@ -558,7 +558,7 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	if compositePoolPlatformDenied(ctx, account.Platform) {
 		return nil, false, nil
 	}
-	if shouldClearStickySession(account, req.RequestedModel) || !openAISchedulingPlatformMatchesAccount(ctx, account, req.Platform) || !account.IsOpenAICompatible() || !account.IsSchedulable() {
+	if shouldClearStickySession(account, req.RequestedModel) || !openAISchedulingPlatformMatchesAccount(ctx, account, req.Platform) || !account.IsOpenAICompatible() || !account.IsSchedulable() || isOpenAIOAuthBlockedByStrictProxy(s.service.cfg, account, time.Now()) {
 		clearBinding()
 		return nil, false, nil
 	}
@@ -1485,6 +1485,10 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 		}
 		if !account.IsSchedulable() {
 			filterStats.exclude("not_schedulable")
+			continue
+		}
+		if isOpenAIOAuthBlockedByStrictProxy(s.service.cfg, account, time.Now()) {
+			filterStats.exclude("strict_proxy_required")
 			continue
 		}
 		if !openAISchedulingPlatformMatchesAccount(ctx, account, req.Platform) || !account.IsOpenAICompatible() {

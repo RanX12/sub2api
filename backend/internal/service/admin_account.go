@@ -628,6 +628,11 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	// Never persist ephemeral SSO/password secrets after OAuth conversion.
 	input.Credentials = SanitizeStoredCredentials(input.Platform, input.Credentials)
 
+	if err := s.validateOpenAIOAuthProxyPolicy(ctx, input.Platform, input.Type, false, 0, input.ProxyID); err != nil {
+		return nil, err
+	}
+	accountExtra = applyOpenAIOAuthSafeDefaultsForCreate(s.cfg, input, accountExtra)
+
 	account, err := buildAccountForCreate(input, accountExtra)
 	if err != nil {
 		return nil, err
@@ -910,6 +915,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			account.ProxyID = input.ProxyID
 		}
 		account.Proxy = nil // 清除关联对象，防止 GORM Save 时根据 Proxy.ID 覆盖 ProxyID
+	}
+	if err := s.validateOpenAIOAuthProxyPolicy(ctx, account.Platform, account.Type, account.IsCredentialShadow(), account.ID, account.ProxyID); err != nil {
+		return nil, err
 	}
 	if !reflect.DeepEqual(previousProbeIdentity, upstreamBillingProbeIdentity(account)) && account.Extra != nil {
 		delete(account.Extra, UpstreamBillingProbeExtraKey)
@@ -1263,11 +1271,28 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// 时目标不得含影子,否则影子会获得独立 proxy、破坏继承不变量(网关按所选影子自身 proxy 出站,
 	// 要等母账号下次改 proxy 才覆盖→漂移)。含影子即整体拒绝,提示从选择中剔除影子。
 	if input.ProxyID != nil {
+		var openAIOAuthBatchCount int
 		for _, acc := range cachedTargets {
 			if acc != nil && acc.IsCredentialShadow() {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_PROXY_INHERITED",
 					"spark shadow account %d proxy is inherited from its parent and cannot be set in bulk; manage it on the parent account", acc.ID)
 			}
+			if acc != nil && isOpenAIOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+				openAIOAuthBatchCount++
+				var nextProxyID *int64
+				if *input.ProxyID > 0 {
+					nextProxyID = input.ProxyID
+				}
+				if err := s.validateOpenAIOAuthProxyPolicy(ctx, acc.Platform, acc.Type, false, acc.ID, nextProxyID); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if s.cfg != nil && s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy > 0 && *input.ProxyID > 0 && openAIOAuthBatchCount > s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy {
+			return nil, infraerrors.BadRequest(
+				"OPENAI_OAUTH_PROXY_LIMIT_EXCEEDED",
+				fmt.Sprintf("cannot bulk-bind %d OpenAI OAuth accounts to one proxy; max allowed per proxy is %d", openAIOAuthBatchCount, s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy),
+			)
 		}
 	}
 

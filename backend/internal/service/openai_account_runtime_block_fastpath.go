@@ -182,6 +182,16 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	if statusCode == http.StatusTooManyRequests {
 		s.markOpenAIOAuth429RateLimited(stateCtx, account, headers, responseBody)
 	}
+	switch {
+	case IsOpenAISilentRefusalErrorBody(responseBody):
+		s.recordOpenAIDegradationSignal(stateCtx, account, openAIDegradationSignalSilentRefusal)
+	case isOpenAIUpstreamCapacityShedEvent(responseBody):
+		s.recordOpenAIDegradationSignal(stateCtx, account, openAIDegradationSignalOverload)
+	case statusCode == http.StatusTooManyRequests:
+		s.recordOpenAIDegradationSignal(stateCtx, account, openAIDegradationSignalRateLimit)
+	case statusCode == http.StatusForbidden:
+		s.recordOpenAIDegradationSignal(stateCtx, account, openAIDegradationSignalForbidden)
+	}
 	if s.rateLimitService == nil {
 		return false
 	}
