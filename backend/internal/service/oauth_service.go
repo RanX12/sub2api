@@ -325,7 +325,7 @@ func (s *OAuthService) RefreshAccountToken(ctx context.Context, account *Account
 			if IsClaudeOAuthStrictProxyEnabled() && (!proxy.IsActive() || proxy.IsExpired(time.Now())) {
 				return nil, infraerrors.New(http.StatusServiceUnavailable, "CLAUDE_OAUTH_PROXY_INACTIVE", "bound proxy is inactive or expired; refusing direct VPS Claude token refresh")
 			}
-			if IsClaudeOAuthStrictProxyEnabled() && account.IsTLSFingerprintEnabled() && isHTTPSProxyProtocol(proxy.Protocol) {
+			if IsClaudeOAuthStrictProxyEnabled() && isClaudeOAuthTLSEffectivelyEnabled(nil, account) && isHTTPSProxyProtocol(proxy.Protocol) {
 				return nil, infraerrors.New(http.StatusServiceUnavailable, "CLAUDE_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS", "bound https:// proxy bypasses uTLS; refusing Claude token refresh")
 			}
 			proxyURL = proxy.URL()

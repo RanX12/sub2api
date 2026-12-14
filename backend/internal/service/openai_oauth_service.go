@@ -232,6 +232,15 @@ func (s *OpenAIOAuthService) RefreshToken(ctx context.Context, refreshToken stri
 
 // RefreshTokenWithClientID refreshes an OpenAI OAuth token with optional client_id.
 func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refreshToken string, proxyURL string, clientID string) (*OpenAITokenInfo, error) {
+	if IsOpenAIOAuthStrictProxyEnabled() {
+		trimmedProxy := strings.TrimSpace(proxyURL)
+		if trimmedProxy == "" {
+			return nil, infraerrors.BadRequest("OPENAI_OAUTH_PROXY_REQUIRED", "OpenAI OAuth token refresh requires an active static residential proxy (direct VPS egress is disabled)")
+		}
+		if IsOpenAIOAuthTLSDefaultEnabled() && strings.HasPrefix(strings.ToLower(trimmedProxy), "https://") {
+			return nil, infraerrors.BadRequest("OPENAI_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS", "https:// proxy bypasses uTLS fingerprinting; use http:// or socks5:// / socks5h:// residential proxy")
+		}
+	}
 	tokenResp, err := s.oauthClient.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 	if err != nil {
 		return nil, err

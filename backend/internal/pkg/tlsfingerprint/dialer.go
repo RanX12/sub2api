@@ -320,10 +320,20 @@ func performTLSHandshake(ctx context.Context, conn net.Conn, profile *Profile, a
 		return nil, fmt.Errorf("apply TLS preset: %w", err)
 	}
 
+	// Bound the TLS handshake independently so detached dial contexts (with no deadline)
+	// cannot stall forever behind a proxy that answered CONNECT but dropped the handshake.
+	handshakeDeadline := time.Now().Add(defaultProxyConnectTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(handshakeDeadline) {
+		handshakeDeadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(handshakeDeadline)
+
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("TLS handshake failed: %w", err)
 	}
+	// Clear handshake deadline before returning the connection for long-lived HTTP/SSE streams.
+	_ = conn.SetDeadline(time.Time{})
 
 	state := tlsConn.ConnectionState()
 	slog.Debug("tls_fingerprint_handshake_success",

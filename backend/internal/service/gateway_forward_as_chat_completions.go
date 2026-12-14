@@ -38,22 +38,16 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, err
 	}
 	if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"error": gin.H{
-				"type":    "server_error",
-				"message": "Claude OAuth account lacks an active uTLS-compatible residential proxy; direct VPS egress is disabled",
-			},
-		})
-		return nil, fmt.Errorf("claude oauth strict proxy blocked account %d", account.ID)
+		return nil, &UpstreamFailoverError{
+			StatusCode:   http.StatusServiceUnavailable,
+			ResponseBody: []byte(`{"error":{"type":"server_error","message":"Claude OAuth account lacks an active uTLS-compatible residential proxy; direct VPS egress is disabled"}}`),
+		}
 	}
 	if s.cfg != nil && s.cfg.Gateway.ClaudeOAuthStrictOfficialClient && account != nil && account.IsAnthropicOAuthOrSetupToken() {
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": gin.H{
-				"type":    "permission_error",
-				"message": "Claude OAuth accounts only accept official Claude Code (CLI / VSCode / JetBrains) requests; Chat Completions bridge is disabled",
-			},
-		})
-		return nil, ErrClaudeCodeOnly
+		return nil, &UpstreamFailoverError{
+			StatusCode:   http.StatusForbidden,
+			ResponseBody: []byte(`{"error":{"type":"permission_error","message":"Claude OAuth accounts only accept official Claude Code (CLI / VSCode / JetBrains) requests; Chat Completions bridge is disabled"}}`),
+		}
 	}
 
 	// 1. Parse Chat Completions request

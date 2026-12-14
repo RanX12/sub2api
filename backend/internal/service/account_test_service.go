@@ -1047,10 +1047,17 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	// Get proxy URL
+	// Get proxy URL (use account.Proxy, or fall back to credentialAccount.Proxy for Spark shadows)
 	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyAccount := account
+	if proxyAccount.Proxy == nil && credentialAccount != nil && credentialAccount.Proxy != nil {
+		proxyAccount = credentialAccount
+	}
+	if proxyAccount.ProxyID != nil && proxyAccount.Proxy != nil {
+		proxyURL = proxyAccount.Proxy.URL()
+	}
+	if isOpenAIOAuthBlockedByStrictProxy(s.cfg, proxyAccount, time.Now()) {
+		return s.sendErrorAndEnd(c, errOpenAIOAuthStrictProxyBlocked.Error())
 	}
 
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, true)

@@ -1555,6 +1555,8 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		SessionWindowStatus:     account.SessionWindowStatus,
 		ParentAccountID:         account.ParentAccountID,
 		QuotaDimension:          account.QuotaDimension,
+		ProxyID:                 cloneInt64Ptr(account.ProxyID),
+		Proxy:                   filterSchedulerProxy(account.Proxy),
 		AccountGroups:           filterSchedulerAccountGroups(account.AccountGroups),
 		GroupIDs:                filterSchedulerGroupIDs(account.GroupIDs, account.AccountGroups),
 		Credentials:             filterSchedulerCredentials(account.Credentials),
@@ -1575,6 +1577,34 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		}
 	}
 	return metadata
+}
+
+func cloneInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
+}
+
+// filterSchedulerProxy projects only the non-secret Proxy fields required by
+// scheduling-time strict-proxy / uTLS compatibility gates (never host/port/auth).
+func filterSchedulerProxy(p *service.Proxy) *service.Proxy {
+	if p == nil {
+		return nil
+	}
+	var expiresAt *time.Time
+	if p.ExpiresAt != nil {
+		t := *p.ExpiresAt
+		expiresAt = &t
+	}
+	return &service.Proxy{
+		ID:           p.ID,
+		Protocol:     p.Protocol,
+		Status:       p.Status,
+		ExpiresAt:    expiresAt,
+		FallbackMode: p.FallbackMode,
+	}
 }
 
 func filterSchedulerAccountGroups(accountGroups []service.AccountGroup) []service.AccountGroup {
@@ -1757,6 +1787,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		service.GrokMediaEligibleExtraKey,
 		"grok_billing_snapshot",
 		"grok_usage_snapshot",
+		// strict-proxy + uTLS 门禁在候选过滤阶段读本投影判定是否允许 https:// 代理。
+		"enable_tls_fingerprint",
 	}
 	filtered := make(map[string]any)
 	for _, key := range keys {

@@ -1012,6 +1012,7 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 		transport := &http.Transport{
 			ResponseHeaderTimeout: 10 * time.Second,
 			ForceAttemptHTTP2:     false,
+			DisableKeepAlives:     true,
 		}
 		if proxyURL == "" {
 			transport.DialTLSContext = tlsfingerprint.NewDialer(tlsProfile, nil).DialTLSContext
@@ -1028,6 +1029,7 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 			return nil, fmt.Errorf("invalid proxy url for openai probe: %w", perr)
 		}
 		if tlsProfile != nil {
+			defer transport.CloseIdleConnections()
 			client = &http.Client{
 				Timeout:   15 * time.Second,
 				Transport: transport,
@@ -1881,7 +1883,7 @@ func (s *AccountUsageService) fetchOAuthUsageRaw(ctx context.Context, account *A
 			if !account.Proxy.IsActive() || account.Proxy.IsExpired(time.Now()) {
 				return nil, fmt.Errorf("bound proxy is inactive or expired; refusing direct VPS Claude usage fetch")
 			}
-			if account.IsTLSFingerprintEnabled() && isHTTPSProxyProtocol(account.Proxy.Protocol) {
+			if (account.IsTLSFingerprintEnabled() || IsClaudeOAuthTLSDefaultEnabled()) && isHTTPSProxyProtocol(account.Proxy.Protocol) {
 				return nil, fmt.Errorf("bound https:// proxy bypasses uTLS; refusing Claude usage fetch")
 			}
 		}

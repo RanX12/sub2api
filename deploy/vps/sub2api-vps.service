@@ -28,7 +28,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/opt/sub2api /etc/sub2api /var/log/sub2api
+ReadWritePaths=/opt/sub2api/data /var/log/sub2api
 
 # Runtime tuning for low-memory VPS
 Environment=GIN_MODE=release

@@ -142,14 +142,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		return nil, err
 	}
 	if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"type": "error",
-			"error": gin.H{
-				"type":    "api_error",
-				"message": "Claude OAuth account lacks an active uTLS-compatible residential proxy; direct VPS egress is disabled",
-			},
-		})
-		return nil, fmt.Errorf("claude oauth strict proxy blocked account %d", account.ID)
+		return nil, &UpstreamFailoverError{
+			StatusCode:   http.StatusServiceUnavailable,
+			ResponseBody: []byte(`{"type":"error","error":{"type":"api_error","message":"Claude OAuth account lacks an active uTLS-compatible residential proxy; direct VPS egress is disabled"}}`),
+		}
 	}
 	if s.cfg != nil && s.cfg.Gateway.ClaudeOAuthStrictOfficialClient && account != nil && account.IsAnthropicOAuthOrSetupToken() {
 		var reqHeaders http.Header
@@ -157,14 +153,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			reqHeaders = c.Request.Header
 		}
 		if !isStrictOfficialClaudeCodeTraffic(ctx, reqHeaders, parsed.Body.Bytes(), parsed) {
-			c.JSON(http.StatusForbidden, gin.H{
-				"type": "error",
-				"error": gin.H{
-					"type":    "permission_error",
-					"message": "Claude OAuth accounts only accept official Claude Code (CLI / VSCode / JetBrains) requests",
-				},
-			})
-			return nil, ErrClaudeCodeOnly
+			return nil, &UpstreamFailoverError{
+				StatusCode:   http.StatusForbidden,
+				ResponseBody: []byte(`{"type":"error","error":{"type":"permission_error","message":"Claude OAuth accounts only accept official Claude Code (CLI / VSCode / JetBrains) requests"}}`),
+			}
 		}
 	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.

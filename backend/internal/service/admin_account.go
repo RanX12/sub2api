@@ -777,6 +777,14 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 	wasOveragesEnabled := account.IsOveragesEnabled()
+	prevStatus := account.Status
+	prevType := account.Type
+	prevTLSEnabled := account.IsTLSFingerprintEnabled()
+	var prevProxyID *int64
+	if account.ProxyID != nil {
+		pid := *account.ProxyID
+		prevProxyID = &pid
+	}
 
 	if input.Name != "" {
 		account.Name = input.Name
@@ -935,12 +943,6 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		account.Proxy = nil // 清除关联对象，防止 GORM Save 时根据 Proxy.ID 覆盖 ProxyID
 	}
-	if err := s.validateOpenAIOAuthProxyPolicy(ctx, account.Platform, account.Type, account.IsCredentialShadow(), account.ID, account.ProxyID); err != nil {
-		return nil, err
-	}
-	if err := s.validateClaudeOAuthProxyPolicy(ctx, account.Platform, account.Type, account.IsCredentialShadow(), account.ID, account.ProxyID, account.IsTLSFingerprintEnabled()); err != nil {
-		return nil, err
-	}
 	if !reflect.DeepEqual(previousProbeIdentity, upstreamBillingProbeIdentity(account)) && account.Extra != nil {
 		delete(account.Extra, UpstreamBillingProbeExtraKey)
 		if !isUpstreamBillingProbeAccount(account) {
@@ -1055,6 +1057,22 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	// credentials/extra，集合未变时不重验）。
 	if ollamaCloudPricingGateRevalidationNeeded(prevPlatform, prevOutboundSet, prevSchedulable, account) {
 		if err := validateOllamaCloudAccountModelPricingGate(s.billingService, account); err != nil {
+			return nil, err
+		}
+	}
+	// Only enforce strict-proxy validation on proxy-binding mutations, account activation,
+	// account-type changes, or newly enabling TLS fingerprinting — never block admins from
+	// disabling, pausing, or editing unrelated fields of an expired-proxy account.
+	proxyBindingChanged := (prevProxyID == nil) != (account.ProxyID == nil) ||
+		(prevProxyID != nil && account.ProxyID != nil && *prevProxyID != *account.ProxyID)
+	activatingAccount := (account.Status == StatusActive && prevStatus != StatusActive) ||
+		(account.Schedulable && !prevSchedulable)
+	tlsEnabledNewly := !prevTLSEnabled && account.IsTLSFingerprintEnabled()
+	if proxyBindingChanged || activatingAccount || tlsEnabledNewly || account.Type != prevType {
+		if err := s.validateOpenAIOAuthProxyPolicy(ctx, account.Platform, account.Type, account.IsCredentialShadow(), account.ID, account.ProxyID); err != nil {
+			return nil, err
+		}
+		if err := s.validateClaudeOAuthProxyPolicy(ctx, account.Platform, account.Type, account.IsCredentialShadow(), account.ID, account.ProxyID, account.IsTLSFingerprintEnabled()); err != nil {
 			return nil, err
 		}
 	}
@@ -1295,6 +1313,12 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	if input.ProxyID != nil {
 		var openAIOAuthBatchCount int
 		var claudeOAuthBatchCount int
+		targetIDSet := make(map[int64]struct{}, len(cachedTargets))
+		for _, acc := range cachedTargets {
+			if acc != nil {
+				targetIDSet[acc.ID] = struct{}{}
+			}
+		}
 		for _, acc := range cachedTargets {
 			if acc != nil && acc.IsCredentialShadow() {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_PROXY_INHERITED",
@@ -1321,17 +1345,41 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 				}
 			}
 		}
-		if s.cfg != nil && s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy > 0 && *input.ProxyID > 0 && openAIOAuthBatchCount > s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy {
-			return nil, infraerrors.BadRequest(
-				"OPENAI_OAUTH_PROXY_LIMIT_EXCEEDED",
-				fmt.Sprintf("cannot bulk-bind %d OpenAI OAuth accounts to one proxy; max allowed per proxy is %d", openAIOAuthBatchCount, s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy),
-			)
-		}
-		if s.cfg != nil && s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy > 0 && *input.ProxyID > 0 && claudeOAuthBatchCount > s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy {
-			return nil, infraerrors.BadRequest(
-				"CLAUDE_OAUTH_PROXY_LIMIT_EXCEEDED",
-				fmt.Sprintf("cannot bulk-bind %d Claude OAuth accounts to one proxy; max allowed per proxy is %d", claudeOAuthBatchCount, s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy),
-			)
+		if s.cfg != nil && *input.ProxyID > 0 && (openAIOAuthBatchCount > 0 || claudeOAuthBatchCount > 0) {
+			var existingOpenAIOutside, existingClaudeOutside int
+			if s.proxyRepo != nil {
+				summaries, err := s.proxyRepo.ListAccountSummariesByProxyID(ctx, *input.ProxyID)
+				if err != nil {
+					return nil, err
+				}
+				for _, acc := range summaries {
+					if _, inBatch := targetIDSet[acc.ID]; inBatch {
+						continue
+					}
+					if isOpenAIOAuthGuardedAccount(acc.Platform, acc.Type, acc.ParentAccountID != nil && *acc.ParentAccountID > 0) {
+						existingOpenAIOutside++
+					}
+					if isClaudeOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+						existingClaudeOutside++
+					}
+				}
+			}
+			if s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy > 0 && openAIOAuthBatchCount > 0 &&
+				existingOpenAIOutside+openAIOAuthBatchCount > s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy {
+				return nil, infraerrors.BadRequest(
+					"OPENAI_OAUTH_PROXY_LIMIT_EXCEEDED",
+					fmt.Sprintf("cannot bulk-bind %d OpenAI OAuth account(s) (%d already bound) to one proxy; max allowed per proxy is %d",
+						openAIOAuthBatchCount, existingOpenAIOutside, s.cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy),
+				)
+			}
+			if s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy > 0 && claudeOAuthBatchCount > 0 &&
+				existingClaudeOutside+claudeOAuthBatchCount > s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy {
+				return nil, infraerrors.BadRequest(
+					"CLAUDE_OAUTH_PROXY_LIMIT_EXCEEDED",
+					fmt.Sprintf("cannot bulk-bind %d Claude OAuth account(s) (%d already bound) to one proxy; max allowed per proxy is %d",
+						claudeOAuthBatchCount, existingClaudeOutside, s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy),
+				)
+			}
 		}
 	}
 

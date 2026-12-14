@@ -461,7 +461,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			msg := "Identity verification required (400): " + upstreamMsg
 			s.handleAuthError(ctx, account, msg)
 			shouldDisable = true
-		} else if account.Platform == PlatformAnthropic {
+		} else if account.Platform == PlatformAnthropic && account.IsAnthropicOAuthOrSetupToken() {
 			if banLabel, isBan := isClaudeFatalBanMessage(upstreamMsg, responseBody); isBan {
 				msg := banLabel + " (400): " + upstreamMsg
 				s.handleAuthError(ctx, account, msg)
@@ -1036,6 +1036,12 @@ func buildForbiddenErrorMessage(prefix string, upstreamMsg string, responseBody 
 // 不应将其视为账号级故障；其他真实 403 继续按平台策略处理。
 func (s *RateLimitService) handle403(ctx context.Context, account *Account, upstreamMsg string, responseBody []byte) (shouldDisable bool) {
 	if isCloudflareBotBlockResponse(responseBody) {
+		if account.Platform == PlatformAnthropic && account.IsAnthropicOAuthOrSetupToken() &&
+			s.claudeRiskGuard != nil && s.claudeRiskGuard.isEnabled() {
+			cooled := s.claudeRiskGuard.RecordSignal(ctx, account, claudeRiskSignalWAFChallenge, upstreamMsg)
+			slog.Warn("claude_403_cloudflare_waf_recorded", "account_id", account.ID, "cooled", cooled, "upstream_message", upstreamMsg)
+			return cooled
+		}
 		slog.Warn(
 			"403_cloudflare_bot_block_skips_account_penalty",
 			"account_id", account.ID,

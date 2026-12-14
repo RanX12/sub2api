@@ -286,3 +286,43 @@ func TestResolveUpdateGitHubRepo(t *testing.T) {
 	t.Setenv("UPDATE_GITHUB_REPO", "CustomOwner/sub2api-fork")
 	require.Equal(t, "CustomOwner/sub2api-fork", resolveUpdateGitHubRepo())
 }
+
+func TestOpenAIOAuthStrictProxy_BlocksShadowWithoutProxy(t *testing.T) {
+	parentID := int64(10)
+	cfg := &config.Config{
+		Gateway: config.GatewayConfig{
+			OpenAIOAuthStrictProxy: true,
+		},
+	}
+	shadow := &Account{
+		ID:              11,
+		Platform:        PlatformOpenAI,
+		Type:            AccountTypeOAuth,
+		ParentAccountID: &parentID,
+	}
+	require.True(t, isOpenAIOAuthBlockedByStrictProxy(cfg, shadow, time.Now()))
+}
+
+func TestShouldBypassMinRefreshInterval_NearExpiryAndExpired(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	farExp := &Account{
+		Credentials: map[string]any{"expires_at": now.Add(2 * time.Hour).Format(time.RFC3339)},
+	}
+	require.False(t, shouldBypassMinRefreshInterval(farExp, now))
+
+	nearExp := &Account{
+		Credentials: map[string]any{"expires_at": now.Add(5 * time.Minute).Format(time.RFC3339)},
+	}
+	require.True(t, shouldBypassMinRefreshInterval(nearExp, now))
+
+	expired := &Account{
+		Credentials: map[string]any{"expires_at": now.Add(-1 * time.Minute).Format(time.RFC3339)},
+	}
+	require.True(t, shouldBypassMinRefreshInterval(expired, now))
+
+	forced := &Account{
+		Credentials: map[string]any{"expires_at": now.Add(2 * time.Hour).Format(time.RFC3339)},
+		Extra:       map[string]any{"force_refresh": true},
+	}
+	require.True(t, shouldBypassMinRefreshInterval(forced, now))
+}

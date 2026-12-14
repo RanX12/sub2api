@@ -175,7 +175,28 @@ func (s *TLSFingerprintProfileService) getRandomProfile() *tlsfingerprint.Profil
 //  2. 启用 + 绑定了 profile_id → 从缓存查找对应 profile
 //  3. 启用 + 未绑定或找不到 → 返回空 Profile（使用代码内置默认值）
 func (s *TLSFingerprintProfileService) ResolveTLSProfile(account *Account) *tlsfingerprint.Profile {
-	if account == nil || !account.IsTLSFingerprintEnabled() {
+	if account == nil {
+		return nil
+	}
+	enabled := account.IsTLSFingerprintEnabled()
+	if !enabled {
+		explicitlyDisabled := false
+		if account.Extra != nil {
+			if raw, exists := account.Extra["enable_tls_fingerprint"]; exists {
+				if v, ok := raw.(bool); ok && !v {
+					explicitlyDisabled = true
+				}
+			}
+		}
+		if !explicitlyDisabled {
+			if account.IsAnthropicOAuthOrSetupToken() && IsClaudeOAuthTLSDefaultEnabled() {
+				enabled = true
+			} else if account.IsOpenAIOAuthLike() && IsOpenAIOAuthTLSDefaultEnabled() {
+				enabled = true
+			}
+		}
+	}
+	if !enabled {
 		return nil
 	}
 	id := account.GetTLSFingerprintProfileID()

@@ -124,23 +124,41 @@ func (r *proxyRepository) Update(ctx context.Context, proxyIn *service.Proxy) er
 }
 
 type proxyProbeIdentity struct {
-	protocol string
-	host     string
-	port     int
-	username string
-	password string
-	status   string
+	protocol       string
+	host           string
+	port           int
+	username       string
+	password       string
+	status         string
+	hasExpiresAt   bool
+	expiresAtNanos int64
+	fallbackMode   string
+}
+
+func (p proxyProbeIdentity) probeFieldsEqual(other proxyProbeIdentity) bool {
+	return p.protocol == other.protocol &&
+		p.host == other.host &&
+		p.port == other.port &&
+		p.username == other.username &&
+		p.password == other.password &&
+		p.status == other.status
 }
 
 func proxyProbeIdentityFromService(proxyIn *service.Proxy) proxyProbeIdentity {
-	return proxyProbeIdentity{
-		protocol: proxyIn.Protocol,
-		host:     proxyIn.Host,
-		port:     proxyIn.Port,
-		username: proxyIn.Username,
-		password: proxyIn.Password,
-		status:   proxyIn.Status,
+	id := proxyProbeIdentity{
+		protocol:     proxyIn.Protocol,
+		host:         proxyIn.Host,
+		port:         proxyIn.Port,
+		username:     proxyIn.Username,
+		password:     proxyIn.Password,
+		status:       proxyIn.Status,
+		fallbackMode: proxyIn.FallbackMode,
 	}
+	if proxyIn.ExpiresAt != nil {
+		id.hasExpiresAt = true
+		id.expiresAtNanos = proxyIn.ExpiresAt.UTC().UnixNano()
+	}
+	return id
 }
 
 func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.Client, proxyIn *service.Proxy) (*dbent.Proxy, error) {
@@ -184,13 +202,23 @@ func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.C
 	if err != nil {
 		return nil, err
 	}
-	if currentIdentity == proxyProbeIdentityFromService(proxyIn) {
+	nextIdentity := proxyProbeIdentityFromService(proxyIn)
+	if currentIdentity == nextIdentity {
 		return updated, nil
 	}
-	accountIDs, err := invalidateProxyProbeSnapshots(ctx, client, proxyIn.ID)
+	var accountIDs []int64
+	if !currentIdentity.probeFieldsEqual(nextIdentity) {
+		probeIDs, err := invalidateProxyProbeSnapshots(ctx, client, proxyIn.ID)
+		if err != nil {
+			return nil, err
+		}
+		accountIDs = append(accountIDs, probeIDs...)
+	}
+	boundIDs, err := listBoundAccountIDsByProxyID(ctx, client, proxyIn.ID)
 	if err != nil {
 		return nil, err
 	}
+	accountIDs = append(accountIDs, boundIDs...)
 	if err := enqueueProxyProbeAccountChanges(ctx, client, accountIDs); err != nil {
 		return nil, err
 	}
@@ -199,7 +227,7 @@ func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.C
 
 func lockProxyProbeIdentity(ctx context.Context, client *dbent.Client, proxyID int64) (proxyProbeIdentity, error) {
 	rows, err := client.QueryContext(ctx, `
-		SELECT protocol, host, port, COALESCE(username, ''), COALESCE(password, ''), status
+		SELECT protocol, host, port, COALESCE(username, ''), COALESCE(password, ''), status, expires_at, COALESCE(fallback_mode, '')
 		FROM proxies
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
@@ -214,11 +242,42 @@ func lockProxyProbeIdentity(ctx context.Context, client *dbent.Client, proxyID i
 		}
 		return proxyProbeIdentity{}, service.ErrProxyNotFound
 	}
-	var identity proxyProbeIdentity
-	if err := rows.Scan(&identity.protocol, &identity.host, &identity.port, &identity.username, &identity.password, &identity.status); err != nil {
+	var (
+		identity  proxyProbeIdentity
+		expiresAt sql.NullTime
+	)
+	if err := rows.Scan(&identity.protocol, &identity.host, &identity.port, &identity.username, &identity.password, &identity.status, &expiresAt, &identity.fallbackMode); err != nil {
 		return proxyProbeIdentity{}, err
 	}
+	if expiresAt.Valid {
+		identity.hasExpiresAt = true
+		identity.expiresAtNanos = expiresAt.Time.UTC().UnixNano()
+	}
 	return identity, rows.Err()
+}
+
+func listBoundAccountIDsByProxyID(ctx context.Context, exec sqlExecutor, proxyID int64) ([]int64, error) {
+	rows, err := exec.QueryContext(ctx, `
+		SELECT id
+		FROM accounts
+		WHERE proxy_id = $1 AND deleted_at IS NULL
+	`, proxyID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	accountIDs := make([]int64, 0)
+	for rows.Next() {
+		var accountID int64
+		if err := rows.Scan(&accountID); err != nil {
+			return nil, err
+		}
+		accountIDs = append(accountIDs, accountID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return accountIDs, nil
 }
 
 func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyID int64) ([]int64, error) {
@@ -484,7 +543,7 @@ func (r *proxyRepository) CountAccountsByProxyID(ctx context.Context, proxyID in
 
 func (r *proxyRepository) ListAccountSummariesByProxyID(ctx context.Context, proxyID int64) ([]service.ProxyAccountSummary, error) {
 	rows, err := r.sql.QueryContext(ctx, `
-		SELECT id, name, platform, type, notes
+		SELECT id, name, platform, type, notes, parent_account_id
 		FROM accounts
 		WHERE proxy_id = $1 AND deleted_at IS NULL
 		ORDER BY id DESC
@@ -497,25 +556,32 @@ func (r *proxyRepository) ListAccountSummariesByProxyID(ctx context.Context, pro
 	out := make([]service.ProxyAccountSummary, 0)
 	for rows.Next() {
 		var (
-			id       int64
-			name     string
-			platform string
-			accType  string
-			notes    sql.NullString
+			id              int64
+			name            string
+			platform        string
+			accType         string
+			notes           sql.NullString
+			parentAccountID sql.NullInt64
 		)
-		if err := rows.Scan(&id, &name, &platform, &accType, &notes); err != nil {
+		if err := rows.Scan(&id, &name, &platform, &accType, &notes, &parentAccountID); err != nil {
 			return nil, err
 		}
 		var notesPtr *string
 		if notes.Valid {
 			notesPtr = &notes.String
 		}
+		var parentIDPtr *int64
+		if parentAccountID.Valid {
+			v := parentAccountID.Int64
+			parentIDPtr = &v
+		}
 		out = append(out, service.ProxyAccountSummary{
-			ID:       id,
-			Name:     name,
-			Platform: platform,
-			Type:     accType,
-			Notes:    notesPtr,
+			ID:              id,
+			Name:            name,
+			Platform:        platform,
+			Type:            accType,
+			Notes:           notesPtr,
+			ParentAccountID: parentIDPtr,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -753,6 +819,11 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 		if err != nil {
 			return nil, err
 		}
+		boundIDs, err := listBoundAccountIDsByProxyID(ctx, exec, proxyID)
+		if err != nil {
+			return nil, err
+		}
+		accountIDs = append(accountIDs, boundIDs...)
 		if err := enqueueProxyProbeAccountChanges(ctx, exec, accountIDs); err != nil {
 			return nil, err
 		}
@@ -785,6 +856,10 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 				  `+excludeClause+`
 				RETURNING id`, proxyID)
 	} else {
+		excludeClause, guardErr := backupProxyOAuthExcludeClause(ctx, exec, proxyID, *target)
+		if guardErr != nil {
+			return nil, guardErr
+		}
 		rows, err = exec.QueryContext(ctx, `
 			UPDATE accounts SET proxy_id=$2, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
 				extra=CASE
@@ -794,6 +869,7 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 				END,
 				updated_at=NOW()
 			WHERE proxy_id=$1 AND deleted_at IS NULL
+			  `+excludeClause+`
 			RETURNING id`, proxyID, *target)
 	}
 	if err != nil {
@@ -817,7 +893,87 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	// Retained strict-proxy OAuth accounts still point at the newly expired proxy;
+	// include them so scheduler_outbox refreshes their cached Proxy.Status to expired.
+	retainedIDs, err := listBoundAccountIDsByProxyID(ctx, exec, proxyID)
+	if err != nil {
+		return nil, err
+	}
+	accountIDs = append(accountIDs, retainedIDs...)
 	return accountIDs, nil
+}
+
+// backupProxyOAuthExcludeClause guards fallback_mode=proxy sweeps against moving
+// OpenAI/Claude OAuth accounts onto an https:// proxy (bypasses uTLS) or exceeding
+// per-proxy OAuth account caps.
+func backupProxyOAuthExcludeClause(ctx context.Context, exec sqlExecutor, sourceProxyID, targetProxyID int64) (string, error) {
+	strictOpenAI := service.IsOpenAIOAuthStrictProxyEnabled()
+	strictClaude := service.IsClaudeOAuthStrictProxyEnabled()
+	maxOpenAI := service.OpenAIOAuthMaxAccountsPerProxy()
+	maxClaude := service.ClaudeOAuthMaxAccountsPerProxy()
+	if !strictOpenAI && !strictClaude && maxOpenAI <= 0 && maxClaude <= 0 {
+		return "", nil
+	}
+
+	var targetProtocol string
+	rowErr := scanSingleRow(ctx, exec, `SELECT COALESCE(protocol, '') FROM proxies WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE`, []any{targetProxyID}, &targetProtocol)
+	if rowErr != nil {
+		return "", rowErr
+	}
+	isHTTPS := strings.EqualFold(strings.TrimSpace(targetProtocol), "https")
+
+	excludeOpenAI := strictOpenAI && service.IsOpenAIOAuthTLSDefaultEnabled() && isHTTPS
+	excludeClaude := strictClaude && service.IsClaudeOAuthTLSDefaultEnabled() && isHTTPS
+
+	if !excludeOpenAI && maxOpenAI > 0 {
+		var existing, moving int64
+		if err := scanSingleRow(ctx, exec, `
+			SELECT COUNT(*) FROM accounts
+			WHERE proxy_id = $1 AND deleted_at IS NULL
+			  AND platform = 'openai' AND type IN ('oauth', 'setup-token')
+			  AND parent_account_id IS NULL`, []any{targetProxyID}, &existing); err != nil {
+			return "", err
+		}
+		if err := scanSingleRow(ctx, exec, `
+			SELECT COUNT(*) FROM accounts
+			WHERE proxy_id = $1 AND deleted_at IS NULL
+			  AND platform = 'openai' AND type IN ('oauth', 'setup-token')
+			  AND parent_account_id IS NULL`, []any{sourceProxyID}, &moving); err != nil {
+			return "", err
+		}
+		if moving > 0 && int(existing+moving) > maxOpenAI {
+			excludeOpenAI = true
+		}
+	}
+	if !excludeClaude && maxClaude > 0 {
+		var existing, moving int64
+		if err := scanSingleRow(ctx, exec, `
+			SELECT COUNT(*) FROM accounts
+			WHERE proxy_id = $1 AND deleted_at IS NULL
+			  AND platform = 'anthropic' AND type IN ('oauth', 'setup-token')`, []any{targetProxyID}, &existing); err != nil {
+			return "", err
+		}
+		if err := scanSingleRow(ctx, exec, `
+			SELECT COUNT(*) FROM accounts
+			WHERE proxy_id = $1 AND deleted_at IS NULL
+			  AND platform = 'anthropic' AND type IN ('oauth', 'setup-token')`, []any{sourceProxyID}, &moving); err != nil {
+			return "", err
+		}
+		if moving > 0 && int(existing+moving) > maxClaude {
+			excludeClaude = true
+		}
+	}
+
+	switch {
+	case excludeOpenAI && excludeClaude:
+		return "AND NOT (platform IN ('openai', 'anthropic') AND type IN ('oauth', 'setup-token'))", nil
+	case excludeOpenAI:
+		return "AND NOT (platform = 'openai' AND type IN ('oauth', 'setup-token'))", nil
+	case excludeClaude:
+		return "AND NOT (platform = 'anthropic' AND type IN ('oauth', 'setup-token'))", nil
+	default:
+		return "", nil
+	}
 }
 
 // CountExpired 返回已过期（status=expired）的代理数量。

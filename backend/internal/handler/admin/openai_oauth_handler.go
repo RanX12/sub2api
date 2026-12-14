@@ -217,13 +217,20 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 	var proxyURL string
 	if req.ProxyID != nil {
 		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
-		if scoped && (err != nil || proxy == nil || !proxy.IsActive() || proxy.IsExpired(time.Now())) {
+		if (scoped || service.IsOpenAIOAuthStrictProxyEnabled()) && (err != nil || proxy == nil || !proxy.IsActive() || proxy.IsExpired(time.Now())) {
 			response.BadRequest(c, "代理不可用")
+			return
+		}
+		if service.IsOpenAIOAuthStrictProxyEnabled() && service.IsOpenAIOAuthTLSDefaultEnabled() && proxy != nil && strings.EqualFold(strings.TrimSpace(proxy.Protocol), "https") {
+			response.BadRequest(c, "https:// proxy bypasses uTLS; use http:// or socks5:// / socks5h:// residential proxy")
 			return
 		}
 		if err == nil && proxy != nil {
 			proxyURL = proxy.URL()
 		}
+	} else if service.IsOpenAIOAuthStrictProxyEnabled() {
+		response.BadRequest(c, "OpenAI OAuth token refresh requires an active static residential proxy")
+		return
 	}
 
 	// 未指定 client_id 时，根据请求路径平台自动设置默认值，避免 repository 层盲猜
@@ -416,9 +423,20 @@ func (h *OpenAIOAuthHandler) CreateAccountFromCodexPAT(c *gin.Context) {
 			response.ErrorFrom(c, err)
 			return
 		}
+		if service.IsOpenAIOAuthStrictProxyEnabled() && (proxy == nil || !proxy.IsActive() || proxy.IsExpired(time.Now())) {
+			response.BadRequest(c, "selected proxy is inactive or expired")
+			return
+		}
+		if service.IsOpenAIOAuthStrictProxyEnabled() && service.IsOpenAIOAuthTLSDefaultEnabled() && proxy != nil && strings.EqualFold(strings.TrimSpace(proxy.Protocol), "https") {
+			response.BadRequest(c, "https:// proxy bypasses uTLS; use http:// or socks5:// / socks5h:// residential proxy")
+			return
+		}
 		if proxy != nil {
 			proxyURL = proxy.URL()
 		}
+	} else if service.IsOpenAIOAuthStrictProxyEnabled() {
+		response.BadRequest(c, "OpenAI PAT validation requires an active static residential proxy")
+		return
 	}
 
 	tokenInfo, err := h.openaiOAuthService.ValidateCodexPersonalAccessToken(c.Request.Context(), req.AccessToken, proxyURL)

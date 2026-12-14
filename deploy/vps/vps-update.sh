@@ -14,15 +14,36 @@ SERVICE_USER="${SERVICE_USER:-sub2api}"
 HEALTH_URL="${HEALTH_URL:-http://127.0.0.1:18080/health}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 
-if [[ -f /etc/sub2api/deploy.env ]]; then
-  # Optional persistent env file for GITHUB_REPO / GITHUB_TOKEN / HEALTH_URL
-  # shellcheck disable=SC1091
-  source /etc/sub2api/deploy.env
-fi
-
 if [[ "${EUID}" -ne 0 ]]; then
   echo "[ERROR] Please run as root (sudo)." >&2
   exit 1
+fi
+
+# Parse optional persistent deploy env as data (never execute/source as shell).
+if [[ -f /etc/sub2api/deploy.env ]]; then
+  ENV_OWNER="$(stat -c '%u' /etc/sub2api/deploy.env 2>/dev/null || echo 'nonroot')"
+  ENV_PERM="$(stat -c '%a' /etc/sub2api/deploy.env 2>/dev/null || echo '777')"
+  if [[ "${ENV_OWNER}" != "0" ]]; then
+    echo "[ERROR] Refusing to read /etc/sub2api/deploy.env: not owned by root." >&2
+    exit 1
+  fi
+  if [[ "${ENV_PERM}" != "600" && "${ENV_PERM}" != "400" ]]; then
+    echo "[ERROR] Refusing to read /etc/sub2api/deploy.env: permissions must be 600/400 (got ${ENV_PERM})." >&2
+    exit 1
+  fi
+  while IFS='=' read -r raw_key raw_val; do
+    [[ -z "${raw_key}" || "${raw_key}" =~ ^[[:space:]]*# ]] && continue
+    key="$(printf '%s' "${raw_key}" | tr -d '[:space:]')"
+    val="${raw_val%\"}"
+    val="${val#\"}"
+    val="${val%\'}"
+    val="${val#\'}"
+    case "${key}" in
+      GITHUB_REPO)  [[ -z "${GITHUB_REPO:-}" || "${GITHUB_REPO}" == "RanX12/sub2api" ]] && GITHUB_REPO="${val}" ;;
+      GITHUB_TOKEN) [[ -z "${GITHUB_TOKEN:-}" ]] && GITHUB_TOKEN="${val}" ;;
+      HEALTH_URL)   [[ -z "${HEALTH_URL:-}" || "${HEALTH_URL}" == "http://127.0.0.1:18080/health" ]] && HEALTH_URL="${val}" ;;
+    esac
+  done < /etc/sub2api/deploy.env
 fi
 
 ARCH_RAW="$(uname -m)"
@@ -106,31 +127,34 @@ if [[ -f "${TARGET_BIN}" ]]; then
   HAD_PREVIOUS=1
 fi
 
-install -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 755 "${TMP_DIR}/sub2api" "${TARGET_BIN}.new"
+install -o root -g root -m 755 "${TMP_DIR}/sub2api" "${TARGET_BIN}.new"
 mv -f "${TARGET_BIN}.new" "${TARGET_BIN}"
 
 if systemctl list-unit-files | grep -q "^${SERVICE_NAME}\.service"; then
   echo "[INFO] Restarting ${SERVICE_NAME}.service..."
-  systemctl restart "${SERVICE_NAME}"
-
-  echo "[INFO] Waiting for health check at ${HEALTH_URL}..."
   HEALTHY=0
-  for i in $(seq 1 20); do
-    if curl -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1; then
-      HEALTHY=1
-      break
-    fi
-    sleep 1
-  done
+  if systemctl restart "${SERVICE_NAME}"; then
+    echo "[INFO] Waiting for health check at ${HEALTH_URL}..."
+    for i in $(seq 1 20); do
+      if curl -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1; then
+        HEALTHY=1
+        break
+      fi
+      sleep 1
+    done
+  else
+    echo "[ERROR] systemctl restart ${SERVICE_NAME} exited non-zero!" >&2
+  fi
 
   if [[ "${HEALTHY}" -eq 1 ]]; then
     echo "[OK] ${SERVICE_NAME} updated and passed health check."
   else
-    echo "[ERROR] Health check failed! Rolling back..." >&2
+    echo "[ERROR] Update verification failed! Rolling back..." >&2
     journalctl -u "${SERVICE_NAME}" -n 30 --no-pager >&2 || true
     if [[ "${HAD_PREVIOUS}" -eq 1 ]]; then
       mv -f "${BACKUP_BIN}" "${TARGET_BIN}"
-      chown "${SERVICE_USER}:${SERVICE_USER}" "${TARGET_BIN}"
+      chown root:root "${TARGET_BIN}"
+      chmod 755 "${TARGET_BIN}"
       systemctl restart "${SERVICE_NAME}" || true
       echo "[WARN] Rolled back to previous binary." >&2
     fi

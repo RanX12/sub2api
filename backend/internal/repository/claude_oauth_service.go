@@ -309,13 +309,19 @@ func createClaudeTokenReqClient(proxyURL string) (*req.Client, error) {
 
 	profile := &tlsfingerprint.Profile{Name: "Built-in Default (Node.js 24.x)"}
 	transport := client.GetTransport()
+	// Prevent per-request token clients from leaking idle keep-alive sockets/goroutines.
+	transport.DisableKeepAlives = true
 	if parsedProxy == nil {
+		// Clear ProxyFromEnvironment so HTTP_PROXY/HTTPS_PROXY cannot bypass DialTLSContext + uTLS.
+		client.SetProxy(nil)
 		transport.DialTLSContext = tlsfingerprint.NewDialer(profile, nil).DialTLSContext
 	} else {
 		switch strings.ToLower(parsedProxy.Scheme) {
 		case "socks5", "socks5h":
+			client.SetProxy(nil)
 			transport.DialTLSContext = tlsfingerprint.NewSOCKS5ProxyDialer(profile, parsedProxy).DialTLSContext
 		case "http":
+			client.SetProxy(nil)
 			transport.DialTLSContext = tlsfingerprint.NewHTTPProxyDialer(profile, parsedProxy).DialTLSContext
 		default:
 			client.SetProxyURL(trimmed)

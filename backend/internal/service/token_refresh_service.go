@@ -635,6 +635,25 @@ func (s *TokenRefreshService) isWithinMinRefreshInterval(accountID int64, now ti
 	return ok && now.Sub(last) < minInterval
 }
 
+// shouldBypassMinRefreshInterval ensures already-expired, near-expiry (<=10m),
+// or force-refresh-flagged tokens are never locked out by the anti-frequency throttle.
+func shouldBypassMinRefreshInterval(account *Account, now time.Time) bool {
+	if account == nil {
+		return false
+	}
+	if account.Extra != nil {
+		if force, ok := account.Extra["force_refresh"].(bool); ok && force {
+			return true
+		}
+	}
+	if expiresAt := account.GetCredentialAsTime("expires_at"); expiresAt != nil {
+		if !expiresAt.After(now.Add(10 * time.Minute)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *TokenRefreshService) markRefreshed(accountID int64, now time.Time) {
 	if s == nil || accountID <= 0 {
 		return
@@ -667,7 +686,7 @@ func (s *TokenRefreshService) processCandidatePage(
 		if !state.registration.refresher.NeedsRefresh(account, platformWindow) {
 			continue
 		}
-		if s.isWithinMinRefreshInterval(account.ID, now) {
+		if s.isWithinMinRefreshInterval(account.ID, now) && !shouldBypassMinRefreshInterval(account, now) {
 			stats.skipped++
 			continue
 		}
@@ -1239,8 +1258,11 @@ func (s *TokenRefreshService) postRefreshActions(ctx context.Context, account *A
 			s.notifyAccountSchedulingBlockCleared(account.ID)
 		}
 	}
-	// 刷新成功后清除临时不可调度状态（处理 OAuth 401 恢复场景）
-	if account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) {
+	// 刷新成功后清除临时不可调度状态（处理 OAuth 401 恢复场景），
+	// 但绝不抹掉由被动风控/降级熔断器施加的冷却窗口。
+	isRiskGuardCooldown := strings.HasPrefix(account.TempUnschedulableReason, "openai_degradation_guard:") ||
+		strings.HasPrefix(account.TempUnschedulableReason, "claude_risk_guard:")
+	if account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) && !isRiskGuardCooldown {
 		if clearErr := s.accountRepo.ClearTempUnschedulable(ctx, account.ID); clearErr != nil {
 			slog.Warn("token_refresh.clear_temp_unschedulable_failed",
 				"account_id", account.ID,

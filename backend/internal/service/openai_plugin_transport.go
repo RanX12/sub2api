@@ -51,10 +51,10 @@ func (s *OpenAIGatewayService) resolveOpenAITLSProfile(account *Account) *tlsfin
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
 func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	// Defense-in-depth: refuse direct VPS egress for OpenAI OAuth accounts under strict-proxy mode.
+	// Defense-in-depth: refuse direct VPS egress for OpenAI OAuth accounts (including Spark shadows) under strict-proxy mode.
 	if isOpenAIOAuthStrictProxyEnabledForConfig(s.cfg) &&
 		account != nil &&
-		isOpenAIOAuthGuardedAccount(account.Platform, account.Type, account.IsCredentialShadow()) &&
+		isOpenAIOAuthGuardedAccount(account.Platform, account.Type, false) &&
 		strings.TrimSpace(proxyURL) == "" {
 		return nil, errOpenAIOAuthStrictProxyBlocked
 	}

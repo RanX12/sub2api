@@ -20,8 +20,9 @@ import (
 // code paths that do not directly receive *config.Config (e.g. proxy expiry sweep
 // and OAuth token refresh service). Defaults to false to keep upstream behavior intact.
 var (
-	openAIOAuthStrictProxyFlag atomic.Bool
-	openAIOAuthTLSDefaultFlag  atomic.Bool
+	openAIOAuthStrictProxyFlag        atomic.Bool
+	openAIOAuthTLSDefaultFlag         atomic.Bool
+	openAIOAuthMaxAccountsPerProxyVal atomic.Int64
 )
 
 // PublishOpenAIAntiDowngradeFlags publishes process-level OpenAI anti-risk flags from config.
@@ -31,6 +32,7 @@ func PublishOpenAIAntiDowngradeFlags(cfg *config.Config) {
 	}
 	openAIOAuthStrictProxyFlag.Store(cfg.Gateway.OpenAIOAuthStrictProxy)
 	openAIOAuthTLSDefaultFlag.Store(cfg.Gateway.OpenAIOAuthTLSFingerprintEnabled)
+	openAIOAuthMaxAccountsPerProxyVal.Store(int64(cfg.Gateway.MaxOpenAIOAuthAccountsPerProxy))
 }
 
 // SetOpenAIOAuthStrictProxyEnabled sets the process-level strict-proxy flag for OpenAI OAuth accounts.
@@ -46,6 +48,11 @@ func IsOpenAIOAuthStrictProxyEnabled() bool {
 // IsOpenAIOAuthTLSDefaultEnabled reports whether OpenAI OAuth uTLS fingerprinting is enabled by default.
 func IsOpenAIOAuthTLSDefaultEnabled() bool {
 	return openAIOAuthTLSDefaultFlag.Load()
+}
+
+// OpenAIOAuthMaxAccountsPerProxy returns the published max OpenAI OAuth accounts per proxy (0 = unlimited).
+func OpenAIOAuthMaxAccountsPerProxy() int {
+	return int(openAIOAuthMaxAccountsPerProxyVal.Load())
 }
 
 func isOpenAIOAuthGuardedAccount(platform, accountType string, isShadow bool) bool {
@@ -70,13 +77,14 @@ func isOpenAIOAuthStrictProxyEnabledForConfig(cfg *config.Config) bool {
 }
 
 // isOpenAIOAuthBlockedByStrictProxy returns true when strict-proxy mode is enabled
-// and this OpenAI OAuth/SetupToken account lacks an active, non-expired proxy
-// (or uses an https:// proxy while uTLS is active, which silently bypasses uTLS).
+// and this OpenAI OAuth/SetupToken account (including Spark shadows, which inherit
+// their parent's proxy) lacks an active, non-expired proxy (or uses an https://
+// proxy while uTLS is active, which silently bypasses uTLS).
 func isOpenAIOAuthBlockedByStrictProxy(cfg *config.Config, account *Account, now time.Time) bool {
 	if !isOpenAIOAuthStrictProxyEnabledForConfig(cfg) || account == nil {
 		return false
 	}
-	if !isOpenAIOAuthGuardedAccount(account.Platform, account.Type, account.IsCredentialShadow()) {
+	if !isOpenAIOAuthGuardedAccount(account.Platform, account.Type, false) {
 		return false
 	}
 	if !hasActiveUnexpiredProxy(account, now) {
@@ -238,7 +246,7 @@ func (s *adminServiceImpl) validateOpenAIOAuthProxyPolicy(
 			if excludeAccountID > 0 && acc.ID == excludeAccountID {
 				continue
 			}
-			if isOpenAIOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+			if isOpenAIOAuthGuardedAccount(acc.Platform, acc.Type, acc.ParentAccountID != nil && *acc.ParentAccountID > 0) {
 				boundCount++
 				if len(conflictNames) < 3 {
 					conflictNames = append(conflictNames, acc.Name)
@@ -273,7 +281,7 @@ func (s *adminServiceImpl) validateProxyDirectFallbackForOpenAI(ctx context.Cont
 		return err
 	}
 	for _, acc := range summaries {
-		if isOpenAIOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+		if isOpenAIOAuthGuardedAccount(acc.Platform, acc.Type, acc.ParentAccountID != nil && *acc.ParentAccountID > 0) {
 			return infraerrors.BadRequest(
 				"OPENAI_OAUTH_DIRECT_FALLBACK_FORBIDDEN",
 				fmt.Sprintf("cannot set fallback_mode=direct while OpenAI OAuth account %q is bound to this proxy", acc.Name),

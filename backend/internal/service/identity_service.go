@@ -189,30 +189,32 @@ func (s *IdentityService) GetOrCreateFingerprintForAccount(ctx context.Context, 
 	if err == nil && cached != nil {
 		needWrite := false
 
-		// Keep DB persisted device_id & locked OS/Arch/Runtime authoritative over Redis.
+		// Keep DB persisted device_id authoritative over Redis; only overwrite locked
+		// OS/Arch/Runtime/SDK fields when explicitly persisted in account.Extra so
+		// legacy accounts with only claude_user_id keep their real cached OS/Arch.
 		if persisted != nil {
 			if persisted.ClientID != "" && cached.ClientID != persisted.ClientID {
 				cached.ClientID = persisted.ClientID
 				needWrite = true
 			}
 			if locked {
-				if persisted.StainlessOS != "" && cached.StainlessOS != persisted.StainlessOS {
+				if strings.TrimSpace(account.GetExtraString(claudeFPExtraOS)) != "" && persisted.StainlessOS != "" && cached.StainlessOS != persisted.StainlessOS {
 					cached.StainlessOS = persisted.StainlessOS
 					needWrite = true
 				}
-				if persisted.StainlessArch != "" && cached.StainlessArch != persisted.StainlessArch {
+				if strings.TrimSpace(account.GetExtraString(claudeFPExtraArch)) != "" && persisted.StainlessArch != "" && cached.StainlessArch != persisted.StainlessArch {
 					cached.StainlessArch = persisted.StainlessArch
 					needWrite = true
 				}
-				if persisted.StainlessRuntime != "" && cached.StainlessRuntime != persisted.StainlessRuntime {
+				if strings.TrimSpace(account.GetExtraString(claudeFPExtraRuntime)) != "" && persisted.StainlessRuntime != "" && cached.StainlessRuntime != persisted.StainlessRuntime {
 					cached.StainlessRuntime = persisted.StainlessRuntime
 					needWrite = true
 				}
-				if persisted.StainlessRuntimeVersion != "" && cached.StainlessRuntimeVersion != persisted.StainlessRuntimeVersion {
+				if strings.TrimSpace(account.GetExtraString(claudeFPExtraRuntimeVersion)) != "" && persisted.StainlessRuntimeVersion != "" && cached.StainlessRuntimeVersion != persisted.StainlessRuntimeVersion {
 					cached.StainlessRuntimeVersion = persisted.StainlessRuntimeVersion
 					needWrite = true
 				}
-				if persisted.StainlessPackageVersion != "" && cached.StainlessPackageVersion != persisted.StainlessPackageVersion {
+				if strings.TrimSpace(account.GetExtraString(claudeFPExtraSDKVersion)) != "" && persisted.StainlessPackageVersion != "" && cached.StainlessPackageVersion != persisted.StainlessPackageVersion {
 					cached.StainlessPackageVersion = persisted.StainlessPackageVersion
 					needWrite = true
 				}

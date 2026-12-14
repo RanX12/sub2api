@@ -1324,3 +1324,49 @@ func TestBuildSchedulerMetadataAccount_KeepsRPMFieldsForRPMGate(t *testing.T) {
 			"投影裁掉 rpm_strategy 会让粘性豁免账号退回三区判定")
 	})
 }
+
+func TestBuildSchedulerMetadataAccount_KeepsStrictProxySchedulingFields(t *testing.T) {
+	proxyID := int64(42)
+	expiresAt := time.Date(2027, 1, 15, 0, 0, 0, 0, time.UTC)
+	account := service.Account{
+		ID:       9001,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		ProxyID:  &proxyID,
+		Proxy: &service.Proxy{
+			ID:           proxyID,
+			Name:         "res-172",
+			Protocol:     "socks5",
+			Host:         "203.0.113.10",
+			Port:         2340,
+			Username:     "secret-user",
+			Password:     "secret-pass",
+			Status:       service.StatusActive,
+			ExpiresAt:    &expiresAt,
+			FallbackMode: service.FallbackModeNone,
+		},
+		Extra: map[string]any{
+			"enable_tls_fingerprint": true,
+		},
+	}
+
+	payload, err := json.Marshal(buildSchedulerMetadataAccount(account))
+	require.NoError(t, err)
+	// Credentials and endpoint addresses must never leak into sched:meta.
+	require.NotContains(t, string(payload), "secret-user")
+	require.NotContains(t, string(payload), "secret-pass")
+	require.NotContains(t, string(payload), "203.0.113.10")
+
+	var restored service.Account
+	require.NoError(t, json.Unmarshal(payload, &restored))
+	require.NotNil(t, restored.ProxyID)
+	require.Equal(t, proxyID, *restored.ProxyID)
+	require.NotNil(t, restored.Proxy)
+	require.Equal(t, proxyID, restored.Proxy.ID)
+	require.Equal(t, "socks5", restored.Proxy.Protocol)
+	require.Equal(t, service.StatusActive, restored.Proxy.Status)
+	require.Equal(t, service.FallbackModeNone, restored.Proxy.FallbackMode)
+	require.NotNil(t, restored.Proxy.ExpiresAt)
+	require.True(t, restored.Proxy.ExpiresAt.Equal(expiresAt))
+	require.True(t, restored.IsTLSFingerprintEnabled())
+}

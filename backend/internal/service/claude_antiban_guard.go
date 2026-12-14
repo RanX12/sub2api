@@ -35,6 +35,7 @@ var (
 	claudeOAuthPassiveUsageOnlyFlag   atomic.Bool
 	claudeOAuthStrictOfficialFlag     atomic.Bool
 	claudeOAuthTLSDefaultFlag         atomic.Bool
+	claudeOAuthMaxAccountsPerProxyVal atomic.Int64
 )
 
 // PublishClaudeAntiBanFlags publishes process-level Claude OAuth anti-ban flags from config.
@@ -48,6 +49,7 @@ func PublishClaudeAntiBanFlags(cfg *config.Config) {
 	claudeOAuthPassiveUsageOnlyFlag.Store(cfg.Gateway.ClaudeOAuthPassiveUsageOnly)
 	claudeOAuthStrictOfficialFlag.Store(cfg.Gateway.ClaudeOAuthStrictOfficialClient)
 	claudeOAuthTLSDefaultFlag.Store(cfg.Gateway.ClaudeOAuthTLSFingerprintEnabled)
+	claudeOAuthMaxAccountsPerProxyVal.Store(int64(cfg.Gateway.MaxClaudeOAuthAccountsPerProxy))
 }
 
 func SetClaudeOAuthStrictProxyEnabled(enabled bool) {
@@ -56,6 +58,10 @@ func SetClaudeOAuthStrictProxyEnabled(enabled bool) {
 
 func IsClaudeOAuthStrictProxyEnabled() bool {
 	return claudeOAuthStrictProxyFlag.Load()
+}
+
+func ClaudeOAuthMaxAccountsPerProxy() int {
+	return int(claudeOAuthMaxAccountsPerProxyVal.Load())
 }
 
 func SetClaudeOAuthDisableCookieAuthEnabled(enabled bool) {
@@ -195,10 +201,14 @@ func ExtractPersistedClaudeFingerprint(account *Account) *Fingerprint {
 		if !IsClaudeOAuthPersistentIdentityEnabled() || account.ID <= 0 {
 			return nil
 		}
-		seedInput := fmt.Sprintf("claude-persistent-device:%d:%s", account.ID, strings.TrimSpace(account.GetExtraString("account_uuid")))
+		// Derive solely from immutable account.ID so later account_uuid backfill never
+		// rotates the account's device_id or OS/Arch preset mid-life.
+		seedInput := fmt.Sprintf("claude-persistent-device:%d", account.ID)
 		sum := sha256.Sum256([]byte(seedInput))
 		deviceID = hex.EncodeToString(sum[:])
 		presetSeed = seedInput
+	} else {
+		presetSeed = "claude-device:" + deviceID
 	}
 	df := defaultFingerprint()
 	if presetSeed != "" {
@@ -272,6 +282,28 @@ func isClaudeOAuthStrictProxyEnabledForConfig(cfg *config.Config) bool {
 	return cfg != nil && cfg.Gateway.ClaudeOAuthStrictProxy
 }
 
+// isClaudeOAuthTLSEffectivelyEnabled reports whether uTLS fingerprinting is
+// active for a Claude OAuth account via explicit per-account setting or global default.
+func isClaudeOAuthTLSEffectivelyEnabled(cfg *config.Config, account *Account) bool {
+	if account == nil || !account.IsAnthropicOAuthOrSetupToken() {
+		return false
+	}
+	if account.IsTLSFingerprintEnabled() {
+		return true
+	}
+	if account.Extra != nil {
+		if raw, exists := account.Extra["enable_tls_fingerprint"]; exists {
+			if v, ok := raw.(bool); ok && !v {
+				return false
+			}
+		}
+	}
+	if cfg != nil {
+		return cfg.Gateway.ClaudeOAuthTLSFingerprintEnabled
+	}
+	return IsClaudeOAuthTLSDefaultEnabled()
+}
+
 // isClaudeOAuthBlockedByStrictProxy returns true when strict-proxy mode is active
 // and this Claude OAuth/SetupToken account lacks an active, non-expired proxy
 // (or uses an https:// proxy while uTLS is enabled, which silently drops uTLS).
@@ -285,7 +317,7 @@ func isClaudeOAuthBlockedByStrictProxy(cfg *config.Config, account *Account, now
 	if !hasActiveUnexpiredProxy(account, now) {
 		return true
 	}
-	if account.IsTLSFingerprintEnabled() && isHTTPSProxyProtocol(account.Proxy.Protocol) {
+	if isClaudeOAuthTLSEffectivelyEnabled(cfg, account) && isHTTPSProxyProtocol(account.Proxy.Protocol) {
 		return true
 	}
 	return false
@@ -496,17 +528,17 @@ func isStrictOfficialClaudeCodeTraffic(ctx context.Context, headers http.Header,
 		return false
 	}
 
-	// Official Claude Code (CLI / VSCode / JetBrains) always sets anthropic-version & x-app.
-	if strings.TrimSpace(headers.Get("X-App")) == "" {
-		return false
-	}
-
-	// Connectivity probes (max_tokens=1) from official CC do not carry system prompts.
+	// Connectivity probes (max_tokens=1) from official CC may omit X-App and system prompts.
 	if gjson.GetBytes(body, "max_tokens").Int() == 1 {
 		return true
 	}
 	if isMaxTokensOne, ok := IsMaxTokensOneHaikuRequestFromContext(ctx); ok && isMaxTokensOne {
 		return true
+	}
+
+	// Official Claude Code (CLI / VSCode / JetBrains) sets x-app on regular traffic.
+	if strings.TrimSpace(headers.Get("X-App")) == "" {
+		return false
 	}
 
 	if strings.TrimSpace(headers.Get("anthropic-beta")) == "" {
@@ -556,10 +588,14 @@ const (
 	claudeRiskSignalWAFChallenge      claudeRiskSignal = "waf_challenge"
 )
 
+const claudeRiskHealthyResetStreak = 8
+
 type claudeRiskAccountState struct {
-	events       map[claudeRiskSignal][]time.Time
-	coolingStage int
-	lastCooledAt time.Time
+	events        map[claudeRiskSignal][]time.Time
+	coolingStage  int
+	lastCooledAt  time.Time
+	cooldownUntil time.Time
+	healthyStreak int
 }
 
 // ClaudeRiskGuard tracks passive anti-ban risk signals for Claude OAuth accounts
@@ -622,7 +658,8 @@ func (g *ClaudeRiskGuard) cooldownSteps() []int {
 	return []int{120, 720, 2880}
 }
 
-// RecordSuccess resets the graduated cooling stage after healthy sustained traffic.
+// RecordSuccess resets the graduated cooling stage only after sustained healthy
+// traffic strictly *after* the most recent cooldown window has expired.
 func (g *ClaudeRiskGuard) RecordSuccess(account *Account) {
 	if !g.isEnabled() || account == nil || !account.IsAnthropicOAuthOrSetupToken() {
 		return
@@ -634,8 +671,14 @@ func (g *ClaudeRiskGuard) RecordSuccess(account *Account) {
 	if !ok {
 		return
 	}
-	if !state.lastCooledAt.IsZero() && now.Sub(state.lastCooledAt) > 2*g.windowDuration() {
+	if !state.cooldownUntil.IsZero() && now.Before(state.cooldownUntil) {
+		return
+	}
+	state.healthyStreak++
+	if state.healthyStreak >= claudeRiskHealthyResetStreak ||
+		(!state.cooldownUntil.IsZero() && now.Sub(state.cooldownUntil) > 2*g.windowDuration() && state.healthyStreak >= 3) {
 		state.coolingStage = 0
+		state.healthyStreak = 0
 	}
 }
 
@@ -689,12 +732,14 @@ func (g *ClaudeRiskGuard) RecordSignal(ctx context.Context, account *Account, si
 		stageIdx = len(steps) - 1
 	}
 	cooldownMinutes := steps[stageIdx]
+	until := now.Add(time.Duration(cooldownMinutes) * time.Minute)
 	state.coolingStage++
 	state.lastCooledAt = now
+	state.cooldownUntil = until
+	state.healthyStreak = 0
 	state.events[signal] = nil
 	g.mu.Unlock()
 
-	until := now.Add(time.Duration(cooldownMinutes) * time.Minute)
 	reason := fmt.Sprintf(
 		"claude_risk_guard: signal=%s count=%d/%d window=%dm stage=%d cooldown=%dm detail=%s",
 		signal, count, threshold, int(window.Minutes()), stageIdx+1, cooldownMinutes, strings.TrimSpace(detail),
@@ -704,7 +749,9 @@ func (g *ClaudeRiskGuard) RecordSignal(ctx context.Context, account *Account, si
 		g.runtimeBlocker.BlockAccountScheduling(account, until, "claude_risk_guard_"+string(signal))
 	}
 	if g.accountRepo != nil {
-		if err := g.accountRepo.SetTempUnschedulable(ctx, account.ID, until, reason); err != nil {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := g.accountRepo.SetTempUnschedulable(bgCtx, account.ID, until, reason); err != nil {
 			logger.LegacyPrintf("service.claude_risk", "account=%d failed to persist risk cooldown: %v", account.ID, err)
 		}
 	}
@@ -743,8 +790,8 @@ func isClaudeFatalBanMessage(upstreamMsg string, body []byte) (string, bool) {
 		return "Account suspended", true
 	case strings.Contains(combined, "identity verification is required"):
 		return "Identity verification required", true
-	case strings.Contains(combined, "terms of service") && (strings.Contains(combined, "violat") || strings.Contains(combined, "suspend") || strings.Contains(combined, "terminat")):
-		return "Terms of service violation", true
+	case strings.Contains(combined, "terms of service") && (strings.Contains(combined, "suspend") || strings.Contains(combined, "terminat") || strings.Contains(combined, "disabled") || strings.Contains(combined, "banned")):
+		return "Terms of service suspension", true
 	case strings.Contains(combined, "account has been terminated") || strings.Contains(combined, "account terminated"):
 		return "Account terminated", true
 	case strings.Contains(combined, "account has been banned") || strings.Contains(combined, "account banned"):

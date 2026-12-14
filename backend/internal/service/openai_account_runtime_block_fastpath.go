@@ -104,6 +104,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	// Capacity shedding describes this request, not account health. Keep the
 	// account schedulable while the request-local retry budget handles recovery.
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIRequestScopedCapacityShed("", responseBody) {
+		s.recordOpenAIDegradationSignal(ctx, account, openAIDegradationSignalOverload)
 		// An explicit model-scoped rule overrides the default retry policy without
 		// turning a request-level overload into an account-wide health failure.
 		model := firstRequestedModel(canonicalModel)
@@ -189,7 +190,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		s.recordOpenAIDegradationSignal(stateCtx, account, openAIDegradationSignalOverload)
 	case statusCode == http.StatusTooManyRequests:
 		s.recordOpenAIDegradationSignal(stateCtx, account, openAIDegradationSignalRateLimit)
-	case statusCode == http.StatusForbidden:
+	case statusCode == http.StatusForbidden && !isCloudflareBotBlockResponse(responseBody) && !isHTMLResponse(responseBody):
 		s.recordOpenAIDegradationSignal(stateCtx, account, openAIDegradationSignalForbidden)
 	}
 	if s.rateLimitService == nil {

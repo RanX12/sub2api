@@ -501,4 +501,92 @@ func TestClaudePreExistingAccountDeterministicDeviceIDFallback(t *testing.T) {
 	require.Equal(t, fp1.ClientID, fp2.ClientID)
 	require.Equal(t, fp1.StainlessOS, fp2.StainlessOS)
 	require.Equal(t, fp1.StainlessArch, fp2.StainlessArch)
+
+	// Backfilling account_uuid later must NOT rotate device_id or OS/Arch.
+	withoutUUID := &Account{
+		ID:       505,
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeOAuth,
+		Extra:    map[string]any{},
+	}
+	fpBeforeUUID := ExtractPersistedClaudeFingerprint(withoutUUID)
+	require.NotNil(t, fpBeforeUUID)
+	require.Equal(t, fpBeforeUUID.ClientID, fp1.ClientID)
+	require.Equal(t, fpBeforeUUID.StainlessOS, fp1.StainlessOS)
+	require.Equal(t, fpBeforeUUID.StainlessArch, fp1.StainlessArch)
+}
+
+func TestClaudeRiskGuard_GraduatedCoolingEscalatesAfterPostCooldownSuccess(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	cfg := &config.Config{
+		Gateway: config.GatewayConfig{
+			ClaudeRiskGuard: config.GatewayClaudeRiskGuardConfig{
+				Enabled:                    true,
+				WindowMinutes:              60,
+				ThirdPartyWarningThreshold: 1,
+				CooldownStepsMinutes:       []int{120, 720, 2880},
+			},
+		},
+	}
+	guard := NewClaudeRiskGuard(cfg, nil, nil)
+	guard.nowFunc = func() time.Time { return now }
+	acc := &Account{ID: 77, Name: "claude-1", Platform: PlatformAnthropic, Type: AccountTypeOAuth}
+
+	// Stage 1: 120m cooldown
+	require.True(t, guard.RecordSignal(context.Background(), acc, claudeRiskSignalThirdPartyWarning, "warn1"))
+	require.Equal(t, 1, guard.states[acc.ID].coolingStage)
+	require.Equal(t, now.Add(120*time.Minute), guard.states[acc.ID].cooldownUntil)
+
+	// After the 120m cooldown expires, a single success must NOT reset coolingStage to 0
+	now = now.Add(125 * time.Minute)
+	guard.RecordSuccess(acc)
+	require.Equal(t, 1, guard.states[acc.ID].coolingStage)
+
+	// Next warning must escalate to stage 2 (720m)
+	require.True(t, guard.RecordSignal(context.Background(), acc, claudeRiskSignalThirdPartyWarning, "warn2"))
+	require.Equal(t, 2, guard.states[acc.ID].coolingStage)
+	require.Equal(t, now.Add(720*time.Minute), guard.states[acc.ID].cooldownUntil)
+
+	// Sustained post-cooldown healthy streak resets coolingStage back to 0
+	now = now.Add(725 * time.Minute)
+	for i := 0; i < claudeRiskHealthyResetStreak; i++ {
+		guard.RecordSuccess(acc)
+	}
+	require.Equal(t, 0, guard.states[acc.ID].coolingStage)
+}
+
+func TestIsStrictOfficialClaudeCodeTraffic_MaxTokensOneProbeWithoutXApp(t *testing.T) {
+	headers := http.Header{}
+	headers.Set("User-Agent", "claude-cli/2.1.22 (external, cli)")
+	body := []byte(`{"model":"claude-haiku-4-5-20251001","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`)
+	require.True(t, isStrictOfficialClaudeCodeTraffic(context.Background(), headers, body, nil))
+}
+
+func TestIsClaudeFatalBanMessage_IgnoresToSViolationContentError(t *testing.T) {
+	_, isBan := isClaudeFatalBanMessage("Request rejected due to Terms of Service violation", nil)
+	require.False(t, isBan)
+
+	label, isBan := isClaudeFatalBanMessage("Your account has been suspended for Terms of Service suspension", nil)
+	require.True(t, isBan)
+	require.NotEmpty(t, label)
+}
+
+func TestIsClaudeOAuthBlockedByStrictProxy_HonorsGlobalTLSDefault(t *testing.T) {
+	proxyID := int64(9)
+	now := time.Now()
+	cfg := &config.Config{
+		Gateway: config.GatewayConfig{
+			ClaudeOAuthStrictProxy:           true,
+			ClaudeOAuthTLSFingerprintEnabled: true,
+		},
+	}
+	// Pre-existing account without explicit extra.enable_tls_fingerprint
+	accHTTPS := &Account{
+		ID:       88,
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeOAuth,
+		ProxyID:  &proxyID,
+		Proxy:    &Proxy{ID: proxyID, Protocol: "https", Status: StatusActive},
+	}
+	require.True(t, isClaudeOAuthBlockedByStrictProxy(cfg, accHTTPS, now))
 }

@@ -42,6 +42,15 @@ func (s *OpenAIOAuthService) ValidateCodexPersonalAccessToken(ctx context.Contex
 	if !strings.HasPrefix(accessToken, "at-") {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_CODEX_PAT_INVALID_PREFIX", "Codex personal access token must start with at-")
 	}
+	if IsOpenAIOAuthStrictProxyEnabled() {
+		trimmedProxy := strings.TrimSpace(proxyURL)
+		if trimmedProxy == "" {
+			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_REQUIRED", "OpenAI OAuth/PAT validation requires an active static residential proxy (direct VPS egress is disabled)")
+		}
+		if IsOpenAIOAuthTLSDefaultEnabled() && strings.HasPrefix(strings.ToLower(trimmedProxy), "https://") {
+			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS", "https:// proxy bypasses uTLS fingerprinting; use http:// or socks5:// / socks5h:// residential proxy")
+		}
+	}
 
 	client, err := httpclient.GetClient(httpclient.Options{
 		ProxyURL:              proxyURL,

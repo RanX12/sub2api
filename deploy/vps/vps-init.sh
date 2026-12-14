@@ -91,9 +91,13 @@ if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "${SERVICE_USER}"
 fi
 
-mkdir -p "${INSTALL_DIR}" "${CONFIG_DIR}" "${LOG_DIR}"
-chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}" "${CONFIG_DIR}" "${LOG_DIR}"
+mkdir -p "${INSTALL_DIR}" "${INSTALL_DIR}/data" "${CONFIG_DIR}" "${LOG_DIR}"
+chown root:root "${INSTALL_DIR}"
+chmod 755 "${INSTALL_DIR}"
+chown root:"${SERVICE_USER}" "${CONFIG_DIR}"
 chmod 750 "${CONFIG_DIR}"
+chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}/data" "${LOG_DIR}"
+chmod 750 "${INSTALL_DIR}/data" "${LOG_DIR}"
 
 # 5. Create PostgreSQL user & database + generate secrets (only if config.yaml doesn't exist yet)
 if [[ ! -f "${CONFIG_DIR}/config.yaml" ]]; then
@@ -123,25 +127,27 @@ EOF
   if [[ -n "${FRONTEND_URL}" ]]; then
     sed -i "s|frontend_url: \"\"|frontend_url: \"${FRONTEND_URL}\"|g" "${CONFIG_DIR}/config.yaml"
   fi
-  chown "${SERVICE_USER}:${SERVICE_USER}" "${CONFIG_DIR}/config.yaml"
-  chmod 600 "${CONFIG_DIR}/config.yaml"
+  chown root:"${SERVICE_USER}" "${CONFIG_DIR}/config.yaml"
+  chmod 640 "${CONFIG_DIR}/config.yaml"
   echo "[OK] Generated ${CONFIG_DIR}/config.yaml with fresh secrets."
 else
   echo "[INFO] Keeping existing ${CONFIG_DIR}/config.yaml untouched."
 fi
 
-# Save optional deploy env (e.g. GITHUB_TOKEN for private repo pulls)
+# Save optional deploy env (root-only; never writable by service user)
 if [[ -n "${GITHUB_TOKEN}" ]]; then
+  install -o root -g root -m 600 /dev/null "${CONFIG_DIR}/deploy.env"
   cat > "${CONFIG_DIR}/deploy.env" <<EOF
 GITHUB_REPO="${GITHUB_REPO}"
 GITHUB_TOKEN="${GITHUB_TOKEN}"
 EOF
+  chown root:root "${CONFIG_DIR}/deploy.env"
   chmod 600 "${CONFIG_DIR}/deploy.env"
 fi
 
-# 6. Install updater script and systemd service
-install -m 755 "${SCRIPT_DIR}/vps-update.sh" "${INSTALL_DIR}/vps-update.sh"
-install -m 644 "${SCRIPT_DIR}/sub2api-vps.service" /etc/systemd/system/sub2api.service
+# 6. Install updater script (root-only) and systemd service
+install -o root -g root -m 700 "${SCRIPT_DIR}/vps-update.sh" "${INSTALL_DIR}/vps-update.sh"
+install -o root -g root -m 644 "${SCRIPT_DIR}/sub2api-vps.service" /etc/systemd/system/sub2api.service
 systemctl daemon-reload
 systemctl enable sub2api
 
