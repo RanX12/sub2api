@@ -642,11 +642,19 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	}
 	accountExtra = applyOpenAIOAuthSafeDefaultsForCreate(s.cfg, input, accountExtra)
 	accountExtra = applyClaudeOAuthSafeDefaultsForCreate(s.cfg, input, accountExtra)
+	if err := validateClaudeOAuthCustomBaseURLForbidden(s.cfg, input.Platform, input.Type, accountExtra); err != nil {
+		return nil, err
+	}
 	claudeTLSEnabled := false
 	if accountExtra != nil {
 		if v, ok := accountExtra["enable_tls_fingerprint"].(bool); ok {
 			claudeTLSEnabled = v
 		}
+	}
+	isGuardedClaude := isClaudeOAuthGuardedAccount(input.Platform, input.Type, false)
+	if isGuardedClaude {
+		claudeProxyPolicyBindMu.Lock()
+		defer claudeProxyPolicyBindMu.Unlock()
 	}
 	if err := s.validateClaudeOAuthProxyPolicy(ctx, input.Platform, input.Type, false, 0, input.ProxyID, claudeTLSEnabled); err != nil {
 		return nil, err
@@ -1060,6 +1068,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, err
 		}
 	}
+	if err := validateClaudeOAuthCustomBaseURLForbidden(s.cfg, account.Platform, account.Type, account.Extra); err != nil {
+		return nil, err
+	}
 	// Only enforce strict-proxy validation on proxy-binding mutations, account activation,
 	// account-type changes, or newly enabling TLS fingerprinting — never block admins from
 	// disabling, pausing, or editing unrelated fields of an expired-proxy account.
@@ -1071,6 +1082,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if proxyBindingChanged || activatingAccount || tlsEnabledNewly || account.Type != prevType {
 		if err := s.validateOpenAIOAuthProxyPolicy(ctx, account.Platform, account.Type, account.IsCredentialShadow(), account.ID, account.ProxyID); err != nil {
 			return nil, err
+		}
+		if isClaudeOAuthGuardedAccount(account.Platform, account.Type, account.IsCredentialShadow()) {
+			claudeProxyPolicyBindMu.Lock()
+			defer claudeProxyPolicyBindMu.Unlock()
 		}
 		if err := s.validateClaudeOAuthProxyPolicy(ctx, account.Platform, account.Type, account.IsCredentialShadow(), account.ID, account.ProxyID, account.IsTLSFingerprintEnabled()); err != nil {
 			return nil, err

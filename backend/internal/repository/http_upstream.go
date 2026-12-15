@@ -6,7 +6,9 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -264,7 +266,7 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	}
 	proxyInfo := "direct"
 	if proxyURL != "" {
-		proxyInfo = proxyURL
+		proxyInfo = redactProxyForLog(proxyURL)
 	}
 	slog.Debug("tls_fingerprint_enabled", "account_id", accountID, "target", targetHost, "proxy", proxyInfo, "profile", profile.Name)
 
@@ -573,9 +575,10 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	}
 	settings := s.resolvePoolSettings(isolation, accountConcurrency)
 	settings = s.applyProfilePoolSettings(settings, upstreamProfile)
-	// TLS 指纹客户端使用独立的缓存键，加 "tls:" 前缀
+	// TLS 指纹客户端使用独立的缓存键，加 "tls:" 前缀，并纳入 profile 标识以免切换模板后复用旧连接
+	tlsProfileKey := buildTLSProfileCacheKey(profile)
 	cacheKey := "tls:" + buildCacheKey(isolation, proxyKey, accountID, upstreamProtocolModeDefault)
-	poolKey := buildPoolKey(settings, upstreamProtocolModeDefault) + ":tls"
+	poolKey := buildPoolKey(settings, upstreamProtocolModeDefault) + ":tls:" + tlsProfileKey
 
 	now := time.Now()
 	nowUnix := now.UnixNano()
@@ -588,7 +591,7 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 			atomic.AddInt64(&entry.inFlight, 1)
 		}
 		s.mu.RUnlock()
-		slog.Debug("tls_fingerprint_reusing_client", "account_id", accountID, "cache_key", cacheKey)
+		slog.Debug("tls_fingerprint_reusing_client", "account_id", accountID, "profile", tlsProfileKey)
 		return entry, nil
 	}
 	s.mu.RUnlock()
@@ -602,12 +605,11 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 				atomic.AddInt64(&entry.inFlight, 1)
 			}
 			s.mu.Unlock()
-			slog.Debug("tls_fingerprint_reusing_client", "account_id", accountID, "cache_key", cacheKey)
+			slog.Debug("tls_fingerprint_reusing_client", "account_id", accountID, "profile", tlsProfileKey)
 			return entry, nil
 		}
 		slog.Debug("tls_fingerprint_evicting_stale_client",
 			"account_id", accountID,
-			"cache_key", cacheKey,
 			"proxy_changed", entry.proxyKey != proxyKey,
 			"pool_changed", entry.poolKey != poolKey)
 		s.removeClientLocked(cacheKey, entry)
@@ -625,7 +627,7 @@ func (s *httpUpstreamService) getClientEntryWithTLS(proxyURL string, accountID i
 	}
 
 	// 创建带 TLS 指纹的 Transport
-	slog.Debug("tls_fingerprint_creating_new_client", "account_id", accountID, "cache_key", cacheKey, "proxy", proxyKey)
+	slog.Debug("tls_fingerprint_creating_new_client", "account_id", accountID, "proxy", redactProxyForLog(proxyKey), "profile", tlsProfileKey)
 	transport, err := buildUpstreamTransportWithTLSFingerprint(settings, parsedProxy, profile)
 	if err != nil {
 		s.mu.Unlock()
@@ -1507,6 +1509,50 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 	}
 
 	return transport, nil
+}
+
+func redactProxyForLog(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == directProxyKey {
+		return trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "<invalid-proxy>"
+	}
+	if u.User != nil {
+		u.User = nil
+	}
+	return u.String()
+}
+
+func buildTLSProfileCacheKey(profile *tlsfingerprint.Profile) string {
+	if profile == nil {
+		return "none"
+	}
+	h := sha256.New()
+	writeUint16Slice := func(label string, vals []uint16) {
+		_, _ = io.WriteString(h, label)
+		for _, v := range vals {
+			_, _ = fmt.Fprintf(h, "%04x,", v)
+		}
+		_, _ = io.WriteString(h, ";")
+	}
+	_, _ = fmt.Fprintf(h, "n=%s;g=%t;a=%s;",
+		strings.TrimSpace(profile.Name),
+		profile.EnableGREASE,
+		strings.Join(profile.ALPNProtocols, ","),
+	)
+	writeUint16Slice("cs=", profile.CipherSuites)
+	writeUint16Slice("cv=", profile.Curves)
+	writeUint16Slice("pf=", profile.PointFormats)
+	writeUint16Slice("sa=", profile.SignatureAlgorithms)
+	writeUint16Slice("sv=", profile.SupportedVersions)
+	writeUint16Slice("ks=", profile.KeyShareGroups)
+	writeUint16Slice("pm=", profile.PSKModes)
+	writeUint16Slice("ex=", profile.Extensions)
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16])
 }
 
 // trackedBody 带跟踪功能的响应体包装器

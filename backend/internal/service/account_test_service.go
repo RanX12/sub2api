@@ -152,11 +152,25 @@ type AccountTestService struct {
 	modelMetadataRegistryAt   time.Time
 	pluginManager             *PluginManager
 	openaiGatewayService      *OpenAIGatewayService
+	identityCache             IdentityCache
+	rateLimitService          *RateLimitService
 	agentIdentityTaskMu       sync.Mutex
 	agentIdentityWS           agentIdentityWSConnectionInvalidator
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
 	// WS dialer when nil (supports proxy + coder/websocket handshake).
 	grokWSDialer openAIWSClientDialer
+}
+
+func (s *AccountTestService) SetIdentityCache(cache IdentityCache) {
+	if s != nil {
+		s.identityCache = cache
+	}
+}
+
+func (s *AccountTestService) SetRateLimitService(rl *RateLimitService) {
+	if s != nil {
+		s.rateLimitService = rl
+	}
 }
 
 func (s *AccountTestService) SetSettingService(settingService *SettingService) {
@@ -620,7 +634,14 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	var testUA string
 	var err error
 	if account.IsAnthropicOAuthOrSetupToken() {
-		testFP = ExtractPersistedClaudeFingerprint(account)
+		if s.identityCache != nil {
+			if cached, cacheErr := s.identityCache.GetFingerprint(ctx, account.ID); cacheErr == nil && cached != nil {
+				testFP = cached
+			}
+		}
+		if testFP == nil {
+			testFP = ExtractPersistedClaudeFingerprint(account)
+		}
 		payload, testUA, err = buildClaudeAccountTestPayload(account, testFP, testModelID)
 		if err != nil {
 			return s.sendErrorAndEnd(c, "Failed to create test payload")
@@ -641,47 +662,55 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 
-	// Set common headers
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-	req.Header.Set("Accept", "application/json")
+	// Set common headers (preserve wire casing on Claude OAuth requests)
+	setHeaderRaw(req.Header, "content-type", "application/json")
+	setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
+	setHeaderRaw(req.Header, "Accept", "application/json")
 
 	// Apply Claude Code client headers
 	for key, value := range claude.DefaultHeaders() {
-		req.Header.Set(key, value)
+		setHeaderRaw(req.Header, resolveWireCasing(key), value)
 	}
 
 	// Set authentication & official CLI fingerprint headers
 	if account.IsOAuth() {
 		if testFP != nil {
 			if testFP.StainlessLang != "" {
-				req.Header.Set("X-Stainless-Lang", testFP.StainlessLang)
+				setHeaderRaw(req.Header, "X-Stainless-Lang", testFP.StainlessLang)
 			}
 			if testFP.StainlessPackageVersion != "" {
-				req.Header.Set("X-Stainless-Package-Version", testFP.StainlessPackageVersion)
+				setHeaderRaw(req.Header, "X-Stainless-Package-Version", testFP.StainlessPackageVersion)
 			}
 			if testFP.StainlessOS != "" {
-				req.Header.Set("X-Stainless-OS", testFP.StainlessOS)
+				setHeaderRaw(req.Header, "X-Stainless-OS", testFP.StainlessOS)
 			}
 			if testFP.StainlessArch != "" {
-				req.Header.Set("X-Stainless-Arch", testFP.StainlessArch)
+				setHeaderRaw(req.Header, "X-Stainless-Arch", testFP.StainlessArch)
 			}
 			if testFP.StainlessRuntime != "" {
-				req.Header.Set("X-Stainless-Runtime", testFP.StainlessRuntime)
+				setHeaderRaw(req.Header, "X-Stainless-Runtime", testFP.StainlessRuntime)
 			}
 			if testFP.StainlessRuntimeVersion != "" {
-				req.Header.Set("X-Stainless-Runtime-Version", testFP.StainlessRuntimeVersion)
+				setHeaderRaw(req.Header, "X-Stainless-Runtime-Version", testFP.StainlessRuntimeVersion)
+			}
+			if testFP.App != "" {
+				setHeaderRaw(req.Header, "x-app", testFP.App)
 			}
 		}
 		if testUA != "" {
-			req.Header.Set("User-Agent", testUA)
+			setHeaderRaw(req.Header, "User-Agent", testUA)
 		}
-		req.Header.Set("x-stainless-helper-method", "stream")
-		req.Header.Set("x-client-request-id", generateRandomUUID())
-		req.Header.Set("anthropic-beta", strings.Join(claude.FullClaudeCodeMimicryBetas(), ","))
-		req.Header.Set("Authorization", "Bearer "+authToken)
+		if md, ok := payload["metadata"].(map[string]string); ok {
+			if parsedUID := ParseMetadataUserID(md["user_id"]); parsedUID != nil && parsedUID.SessionID != "" {
+				setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsedUID.SessionID)
+			}
+		}
+		setHeaderRaw(req.Header, "x-stainless-helper-method", "stream")
+		setHeaderRaw(req.Header, "x-client-request-id", generateRandomUUID())
+		setHeaderRaw(req.Header, "anthropic-beta", strings.Join(claude.FullClaudeCodeMimicryBetas(), ","))
+		setHeaderRaw(req.Header, "authorization", "Bearer "+authToken)
 	} else {
-		req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
+		setHeaderRaw(req.Header, "anthropic-beta", claude.APIKeyBetaHeader)
 		// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer，
 		// 其余保持 extra/default 行为。
 		setAnthropicAPIKeyAuthHeader(req.Header, account, authToken, account.GetBaseURL())
@@ -706,8 +735,13 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		body, _ := io.ReadAll(resp.Body)
 		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body))
 
-		// 403 表示账号被上游封禁，标记为 error 状态
-		if resp.StatusCode == http.StatusForbidden {
+		if account.IsAnthropicOAuthOrSetupToken() && s.rateLimitService != nil {
+			// Route Claude OAuth test errors through unified RateLimitService / ClaudeRiskGuard
+			// so Cloudflare WAF 403s or third-party warnings trigger graduated cooling instead of
+			// blindly marking permanent StatusError.
+			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, testModelID)
+		} else if resp.StatusCode == http.StatusForbidden {
+			// 403 表示账号被上游封禁，标记为 error 状态
 			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
 		}
 

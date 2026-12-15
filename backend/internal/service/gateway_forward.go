@@ -141,22 +141,37 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
 		return nil, err
 	}
+	if account != nil && account.IsAnthropicOAuthOrSetupToken() && IsClaudeAccountRuntimeBlocked(account.ID, time.Now()) {
+		return nil, &UpstreamFailoverError{
+			StatusCode:   http.StatusServiceUnavailable,
+			ResponseBody: []byte(`{"type":"error","error":{"type":"api_error","message":"Claude OAuth account is temporarily cooled down by anti-ban risk guard"}}`),
+		}
+	}
 	if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
 		return nil, &UpstreamFailoverError{
 			StatusCode:   http.StatusServiceUnavailable,
 			ResponseBody: []byte(`{"type":"error","error":{"type":"api_error","message":"Claude OAuth account lacks an active uTLS-compatible residential proxy; direct VPS egress is disabled"}}`),
 		}
 	}
+	var incomingHeaders http.Header
+	if c != nil && c.Request != nil {
+		incomingHeaders = c.Request.Header
+	}
+	originalReqBodySnapshot := parsed.Body.Bytes()
 	if s.cfg != nil && s.cfg.Gateway.ClaudeOAuthStrictOfficialClient && account != nil && account.IsAnthropicOAuthOrSetupToken() {
-		var reqHeaders http.Header
-		if c != nil && c.Request != nil {
-			reqHeaders = c.Request.Header
-		}
-		if !isStrictOfficialClaudeCodeTraffic(ctx, reqHeaders, parsed.Body.Bytes(), parsed) {
+		if !isStrictOfficialClaudeCodeTraffic(ctx, incomingHeaders, originalReqBodySnapshot, parsed) {
 			return nil, &UpstreamFailoverError{
 				StatusCode:   http.StatusForbidden,
 				ResponseBody: []byte(`{"type":"error","error":{"type":"permission_error","message":"Claude OAuth accounts only accept official Claude Code (CLI / VSCode / JetBrains) requests"}}`),
 			}
+		}
+	}
+	// Cross-account history & local-cache hygiene guard: reject foreign account history,
+	// foreign thinking signatures, uncleaned ~/.claude.json account_uuid, or header/body
+	// session mismatches BEFORE touching upstream (non-failover hard block).
+	if s.claudeHistoryGuard != nil && account != nil && account.IsAnthropicOAuthOrSetupToken() {
+		if blockErr := s.claudeHistoryGuard.ValidateRequestForAccount(ctx, s.cfg, account, incomingHeaders, originalReqBodySnapshot); blockErr != nil {
+			return nil, blockErr
 		}
 	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
@@ -411,11 +426,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	// 解析 TLS 指纹 profile（同一请求生命周期内不变，避免重试循环中重复解析）
 	tlsProfile := s.tlsFPProfileService.ResolveTLSProfile(account)
 
-	// 调试日志：记录即将转发的账号信息
+	// 调试日志：记录即将转发的账号信息（对 proxyURL 脱敏，不输出代理账密）
 	logger.LegacyPrintf("service.gateway", "[Forward] Using account: ID=%d Name=%s Platform=%s Type=%s TLSFingerprint=%v Proxy=%s",
-		account.ID, account.Name, account.Platform, account.Type, tlsProfile, proxyURL)
+		account.ID, account.Name, account.Platform, account.Type, tlsProfile, redactProxyURLForLog(proxyURL))
 
-	if err := applyClaudeOAuthRequestJitter(ctx, s.cfg, account); err != nil {
+	isProbeReq := gjson.GetBytes(body, "max_tokens").Int() == 1
+	if err := defaultClaudeHumanPacer.PaceBeforeDispatch(ctx, s.cfg, account, IsRealUserMessage(parsed), isProbeReq); err != nil {
 		return nil, err
 	}
 	// Pre-filter: strip empty text blocks (including nested in tool_result) to prevent upstream 400.
@@ -496,7 +512,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			if readErr == nil {
 				_ = resp.Body.Close()
 
-				if s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
+				// Under Claude cross-account history / strict local-cache protection, do NOT
+				// silently strip invalid thinking signatures and retry on Claude OAuth: an invalid
+				// signature indicates foreign/corrupted local conversation history and must fail loudly.
+				blockSilentSigStrip := account != nil && account.IsAnthropicOAuthOrSetupToken() && s.cfg != nil &&
+					(s.cfg.Gateway.ClaudeOAuthBlockCrossAccountHistory || s.cfg.Gateway.ClaudeOAuthStrictLocalCacheGuard)
+				if s.shouldRectifySignatureError(ctx, account, respBody, reqModel) && !blockSilentSigStrip {
 					appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 						ProxyID:            opsUpstreamProxyID(account),
 						ProxyName:          opsUpstreamProxyName(account),
@@ -881,11 +902,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		return s.handleErrorResponse(ctx, resp, c, account, reqModel)
 	}
 
-	// 处理正常响应
-	if s.rateLimitService != nil {
-		s.rateLimitService.RecordClaudeSuccess(account)
-	}
-
+	// 处理正常响应：先同步 wire body 并释放串行锁，待流式/非流式完整结束后再记录
+	// Claude 健康成功计数与会话/签名归属，避免流内出现 error 事件时误记健康。
 	if !bytes.Equal(lastWireBody, body) {
 		// 成功后再同步最终 wire body，避免失败重试从已签名 CCH 的 body 继续派生。
 		if err := replaceBody(lastWireBody); err != nil {
@@ -901,9 +919,15 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
+	var respArtifacts *ClaudeResponseArtifacts
 	if reqStream {
 		writerSizeBeforeStream := c.Writer.Size()
 		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, reqModel, shouldMimicClaudeCode)
+		if streamResult != nil && streamResult.artifacts != nil && s.claudeHistoryGuard != nil {
+			// Even on partial stream / client disconnect, record any artifacts already returned
+			// by Anthropic so subsequent turns stay pinned to this account.
+			s.claudeHistoryGuard.RecordServedRequest(ctx, s.cfg, account, incomingHeaders, originalReqBodySnapshot, streamResult.artifacts)
+		}
 		if err != nil {
 			var sseErr *sseStreamErrorEventError
 			if errors.As(err, &sseErr) {
@@ -919,11 +943,24 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
+		respArtifacts = streamResult.artifacts
 	} else {
 		usage, err = s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, reqModel)
 		if err != nil {
 			return nil, err
 		}
+		if c != nil {
+			if raw, ok := c.Get(claudeResponseArtifactsCtxKey); ok {
+				respArtifacts, _ = raw.(*ClaudeResponseArtifacts)
+			}
+		}
+	}
+
+	if s.claudeHistoryGuard != nil {
+		s.claudeHistoryGuard.RecordServedRequest(ctx, s.cfg, account, incomingHeaders, originalReqBodySnapshot, respArtifacts)
+	}
+	if s.rateLimitService != nil {
+		s.rateLimitService.RecordClaudeSuccess(account)
 	}
 
 	return &ForwardResult{
@@ -1120,8 +1157,9 @@ func (s *GatewayService) isStickyAccountUpstreamRestricted(ctx context.Context, 
 // 处理并触发账号侧副作用，其余按 403；同时登记 stream_error 运维记录。
 func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, rawData, model string, outputStarted bool) *UpstreamFailoverError {
 	body := []byte(rawData)
+	errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String())
 	semanticStatus := http.StatusForbidden
-	if !outputStarted && gjson.GetBytes(body, "error.type").String() == "overloaded_error" {
+	if !outputStarted && errType == "overloaded_error" {
 		semanticStatus = 529
 		syntheticResp := &http.Response{
 			StatusCode: semanticStatus,
@@ -1129,6 +1167,27 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 			Body:       io.NopCloser(bytes.NewReader(body)),
 		}
 		s.handleFailoverSideEffects(ctx, syntheticResp, account, model)
+	} else if account != nil && account.IsAnthropicOAuthOrSetupToken() && s.rateLimitService != nil && errType != "overloaded_error" {
+		// Report non-overload SSE stream errors (third-party warnings, fatal bans,
+		// rate_limit_error, authentication_error, permission_error) to RateLimitService /
+		// ClaudeRiskGuard when risk guard is active or an unambiguous ban is detected.
+		_, isFatalBan := isClaudeFatalBanMessage(extractUpstreamErrorMessage(body), body)
+		riskEnabled := s.rateLimitService.claudeRiskGuard != nil && s.rateLimitService.claudeRiskGuard.isEnabled()
+		if isFatalBan || riskEnabled {
+			sideEffectStatus := http.StatusForbidden
+			switch errType {
+			case "rate_limit_error":
+				sideEffectStatus = http.StatusTooManyRequests
+			case "authentication_error":
+				sideEffectStatus = http.StatusUnauthorized
+			}
+			syntheticResp := &http.Response{
+				StatusCode: sideEffectStatus,
+				Header:     resp.Header.Clone(),
+				Body:       io.NopCloser(bytes.NewReader(body)),
+			}
+			s.handleFailoverSideEffects(ctx, syntheticResp, account, model)
+		}
 	}
 
 	upstreamMsg := sanitizeUpstreamErrorMessage(

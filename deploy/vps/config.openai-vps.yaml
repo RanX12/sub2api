@@ -111,9 +111,28 @@ gateway:
   claude_oauth_passive_usage_only: true
   # 10) Serve /v1/messages/count_tokens locally for Claude OAuth to reduce upstream surface.
   claude_oauth_local_count_tokens: true
-  # 11) Persist heterogeneous device_id + OS/Arch/Runtime into PostgreSQL and lock against client drift.
+  # 11) Persist heterogeneous Node.js 24.x device_id + OS/Arch/Runtime/App/UASuffix into PostgreSQL and lock against client drift.
   claude_oauth_persistent_identity: true
-  # 12) Passive anti-ban risk guard (graduated cooling: 2h -> 12h -> 48h).
+  # 12) Block cross-account conversation history (session_id / thinking.signature / redacted_thinking / tool_use.id / container / file_id)
+  #     and strictly pin owned multi-turn sessions to their original Claude OAuth account (never failover history across accounts).
+  claude_oauth_block_cross_account_history: true
+  # 13) Strict local-cache hygiene guard: reject foreign ~/.claude.json account_uuid, header/body session mismatches,
+  #     unowned multi-turn resumed history (~/.claude/projects), disable silent thinking-strip 400 retry, and detect mid-validity 401 token conflicts.
+  claude_oauth_strict_local_cache_guard: true
+  # 14) Disable risky admin side-channel probes (reset-credits & upstream /v1/models sync) for Claude OAuth accounts.
+  claude_oauth_disable_side_channel_probes: true
+  # 15) Apply default concurrency/max_sessions/base_rpm as runtime ceilings for ALL (including pre-existing) Claude OAuth accounts.
+  claude_oauth_enforce_runtime_limits: true
+  # 16) Human-like request pacing & session cadence simulation (triangular jitter, min human turn interval, hourly new-session cap).
+  claude_oauth_human_pacing:
+    enabled: true
+    min_user_message_interval_ms: 1200
+    user_turn_jitter_min_ms: 150
+    user_turn_jitter_max_ms: 650
+    tool_turn_jitter_min_ms: 80
+    tool_turn_jitter_max_ms: 350
+    max_new_sessions_per_hour: 6
+  # 17) Passive anti-ban risk guard (graduated cooling: 2h -> 12h -> 48h, with fast-path runtime block + restart-safe stage persistence).
   claude_risk_guard:
     enabled: true
     window_minutes: 60
@@ -121,6 +140,7 @@ gateway:
     forbidden_threshold: 1
     implicit_rate_limit_threshold: 2
     waf_challenge_threshold: 2
+    token_conflict_threshold: 1
     cooldown_steps_minutes: [120, 720, 2880]
 
   # Smooth real user messages on Claude OAuth accounts with RPM-adaptive throttling

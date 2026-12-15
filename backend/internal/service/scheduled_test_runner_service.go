@@ -120,6 +120,21 @@ func (s *ScheduledTestRunnerService) runScheduled() {
 }
 
 func (s *ScheduledTestRunnerService) runOnePlan(ctx context.Context, plan *ScheduledTestPlan) {
+	// Skip scheduled probes for accounts under an active anti-ban / degradation cooldown
+	// so automated probing neither pokes a cooling account nor clears its risk freeze.
+	if s.accountTestSvc != nil && s.accountTestSvc.accountRepo != nil {
+		if acc, err := s.accountTestSvc.accountRepo.GetByID(ctx, plan.AccountID); err == nil && acc != nil {
+			now := time.Now()
+			if IsClaudeAccountRuntimeBlocked(acc.ID, now) ||
+				(acc.TempUnschedulableUntil != nil && now.Before(*acc.TempUnschedulableUntil) && IsRiskGuardCooldownReason(acc.TempUnschedulableReason)) {
+				logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d skipped: account=%d is under active risk-guard cooldown", plan.ID, plan.AccountID)
+				if nextRun, cerr := computeNextRun(plan.CronExpression, now); cerr == nil {
+					_ = s.planRepo.UpdateAfterRun(ctx, plan.ID, now, nextRun)
+				}
+				return
+			}
+		}
+	}
 	result, err := s.accountTestSvc.RunTestBackground(ctx, plan.AccountID, plan.ModelID)
 	if err != nil {
 		logger.LegacyPrintf("service.scheduled_test_runner", "[ScheduledTestRunner] plan=%d RunTestBackground error: %v", plan.ID, err)

@@ -14,6 +14,8 @@ var ccVersionInBillingRe = regexp.MustCompile(`cc_version=\d+\.\d+\.\d+`)
 
 var ccVersionWithFingerprintInBillingRe = regexp.MustCompile(`cc_version=\d+\.\d+\.\d+\.[0-9a-fA-F]{3}\b`)
 
+var ccEntrypointInBillingRe = regexp.MustCompile(`cc_entrypoint=[A-Za-z0-9._-]+`)
+
 // effectiveBillingUserAgent 选择写进 x-anthropic-billing-header 的 User-Agent。
 // OAuth mimicry 强制使用调用方传入的 mimicUserAgent（与出站 User-Agent 头同源、
 // 同一次请求内取一次复用，保证 cc_version 与出站头版本严格一致），
@@ -67,5 +69,37 @@ func syncBillingHeaderVersion(body []byte, userAgent string) []byte {
 		return true
 	})
 
+	return body
+}
+
+// syncBillingHeaderEntrypoint aligns cc_entrypoint=... inside x-anthropic-billing-header
+// with the account's locked x-app value (e.g. "cli") so multi-client traffic on one account
+// never emits contradictory entrypoint vs User-Agent/x-app values.
+func syncBillingHeaderEntrypoint(body []byte, app string) []byte {
+	app = strings.TrimSpace(app)
+	if app == "" || len(body) == 0 {
+		return body
+	}
+	systemResult := gjson.GetBytes(body, "system")
+	if !systemResult.Exists() || !systemResult.IsArray() {
+		return body
+	}
+	replacement := "cc_entrypoint=" + app
+	idx := 0
+	systemResult.ForEach(func(_, item gjson.Result) bool {
+		text := item.Get("text")
+		if text.Exists() && text.Type == gjson.String &&
+			strings.HasPrefix(text.String(), "x-anthropic-billing-header") {
+			orig := text.String()
+			newText := ccEntrypointInBillingRe.ReplaceAllString(orig, replacement)
+			if newText != orig {
+				if updated, err := sjson.SetBytes(body, fmt.Sprintf("system.%d.text", idx), newText); err == nil {
+					body = updated
+				}
+			}
+		}
+		idx++
+		return true
+	})
 	return body
 }

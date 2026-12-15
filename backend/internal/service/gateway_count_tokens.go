@@ -135,6 +135,31 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		s.countTokensError(c, http.StatusServiceUnavailable, "api_error", "Claude OAuth account lacks an active uTLS-compatible residential proxy")
 		return fmt.Errorf("claude oauth strict proxy blocked account %d", account.ID)
 	}
+	if s.cfg != nil && s.cfg.Gateway.ClaudeOAuthStrictOfficialClient && account != nil && account.IsAnthropicOAuthOrSetupToken() {
+		var reqHeaders http.Header
+		if c != nil && c.Request != nil {
+			reqHeaders = c.Request.Header
+		}
+		if !isStrictOfficialClaudeCodeTraffic(ctx, reqHeaders, body, parsed) {
+			s.countTokensError(c, http.StatusForbidden, "permission_error", "Claude OAuth accounts only accept official Claude Code (CLI / VSCode / JetBrains) requests")
+			return fmt.Errorf("claude oauth strict official client blocked count_tokens on account %d", account.ID)
+		}
+	}
+	if s.claudeHistoryGuard != nil && account != nil && account.IsAnthropicOAuthOrSetupToken() {
+		var reqHeaders http.Header
+		if c != nil && c.Request != nil {
+			reqHeaders = c.Request.Header
+		}
+		if blockErr := s.claudeHistoryGuard.ValidateRequestForAccount(ctx, s.cfg, account, reqHeaders, body); blockErr != nil {
+			var antiBanErr *ClaudeAntiBanBlockError
+			if errors.As(blockErr, &antiBanErr) {
+				s.countTokensError(c, antiBanErr.StatusCode, antiBanErr.ErrorType, antiBanErr.Message)
+			} else {
+				s.countTokensError(c, http.StatusForbidden, "permission_error", blockErr.Error())
+			}
+			return blockErr
+		}
+	}
 
 	// 多协议 API Key 供应商（国产厂商、聚合平台、Ollama Cloud）的 Anthropic 兼容层均未
 	// 提供 /v1/messages/count_tokens：与 OpenAI 族链 ForwardCountTokensAsAnthropic 同口径
@@ -225,7 +250,10 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 	}
 
 	// 检测 thinking block 签名错误（400）并重试一次（过滤 thinking blocks）
-	if resp.StatusCode == 400 && s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
+	// 启用 Claude OAuth 跨账号/本地缓存防封守卫时禁止静默剥离 thinking 重试。
+	blockSilentSigStrip := account != nil && account.IsAnthropicOAuthOrSetupToken() && s.cfg != nil &&
+		(s.cfg.Gateway.ClaudeOAuthBlockCrossAccountHistory || s.cfg.Gateway.ClaudeOAuthStrictLocalCacheGuard)
+	if resp.StatusCode == 400 && !blockSilentSigStrip && s.shouldRectifySignatureError(ctx, account, respBody, reqModel) {
 		logger.LegacyPrintf("service.gateway", "Account %d: detected thinking block signature error on count_tokens, retrying with filtered thinking blocks", account.ID)
 
 		filteredBody := FilterThinkingBlocksForRetry(body, reqModel)
@@ -523,6 +551,9 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 			targetURL = protocolTargetURL
 		}
 	} else if account.IsCustomBaseURLEnabled() {
+		if account.IsAnthropicOAuthOrSetupToken() {
+			return nil, nil, fmt.Errorf("custom_base_url is forbidden for Claude OAuth account %d (refusing to send OAuth bearer or proxy credentials to third-party relay)", account.ID)
+		}
 		customURL := account.GetCustomBaseURL()
 		if customURL == "" {
 			return nil, nil, fmt.Errorf("custom_base_url is enabled but not configured for account %d", account.ID)
@@ -545,17 +576,19 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	if s.settingService != nil {
 		ctEnableFP, ctEnableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
+	if account.IsAnthropicOAuthOrSetupToken() && IsClaudeOAuthPersistentIdentityEnabled() {
+		ctEnableFP = true
+		ctEnableMPT = false
+	}
 	var ctFingerprint *Fingerprint
 	if account.IsOAuth() && s.identityService != nil {
 		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, clientHeaders)
 		if err == nil {
 			ctFingerprint = fp
-			if !ctEnableMPT {
-				accountUUID := account.GetExtraString("account_uuid")
-				if accountUUID != "" && fp.ClientID != "" {
-					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, fp.ClientID, fp.UserAgent); err == nil && len(newBody) > 0 {
-						body = newBody
-					}
+			if !ctEnableMPT && fp.ClientID != "" {
+				accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+				if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, fp.ClientID, fp.UserAgent); err == nil && len(newBody) > 0 {
+					body = newBody
 				}
 			}
 		}
@@ -571,6 +604,9 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	ctMimicUserAgent := claude.DefaultUserAgent()
 	if billingUA := effectiveBillingUserAgent(ctMimicUserAgent, tokenType, mimicClaudeCode, billingFingerprint); billingUA != "" {
 		body = syncBillingHeaderVersion(body, billingUA)
+	}
+	if billingFingerprint != nil && billingFingerprint.App != "" && account.IsAnthropicOAuthOrSetupToken() && IsClaudeFingerprintLocked(account) {
+		body = syncBillingHeaderEntrypoint(body, billingFingerprint.App)
 	}
 
 	// === 计算最终 anthropic-beta header（先于 body sanitize 与 CCH 签名）===
@@ -645,12 +681,18 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
 	}
 
-	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
-	if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" {
-		if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
-			if parsed := ParseMetadataUserID(uid); parsed != nil {
+	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖；
+	// count_tokens 请求常不含 metadata.user_id，此时同样按 accountID::sessionID 重写头中 session_id。
+	if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
+		if parsed := ParseMetadataUserID(uid); parsed != nil && parsed.SessionID != "" {
+			if getHeaderRaw(req.Header, "X-Claude-Code-Session-Id") != "" ||
+				(tokenType == "oauth" && account.IsAnthropicOAuthOrSetupToken() && IsClaudeOAuthPersistentIdentityEnabled()) {
 				setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
 			}
+		}
+	} else if tokenType == "oauth" && account.IsAnthropicOAuthOrSetupToken() && !ctEnableMPT {
+		if rawSessID := strings.TrimSpace(getHeaderRaw(req.Header, "X-Claude-Code-Session-Id")); rawSessID != "" {
+			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", generateUUIDFromSeed(fmt.Sprintf("%d::%s", account.ID, rawSessID)))
 		}
 	}
 

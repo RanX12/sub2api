@@ -686,6 +686,16 @@ func (s *TokenRefreshService) processCandidatePage(
 		if !state.registration.refresher.NeedsRefresh(account, platformWindow) {
 			continue
 		}
+		// Skip routine proactive background refreshes while a Claude OAuth account is
+		// under an active anti-ban risk cooldown, unless the token is already expired,
+		// near-expiry (<=10m), or explicitly force-flagged.
+		if account.IsAnthropicOAuthOrSetupToken() &&
+			account.TempUnschedulableUntil != nil && now.Before(*account.TempUnschedulableUntil) &&
+			IsRiskGuardCooldownReason(account.TempUnschedulableReason) &&
+			!shouldBypassMinRefreshInterval(account, now) {
+			stats.skipped++
+			continue
+		}
 		if s.isWithinMinRefreshInterval(account.ID, now) && !shouldBypassMinRefreshInterval(account, now) {
 			stats.skipped++
 			continue

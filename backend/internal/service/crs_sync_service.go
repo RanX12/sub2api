@@ -378,6 +378,26 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 				result.Items = append(result.Items, item)
 				continue
 			}
+			if isClaudeOAuthGuardedAccount(PlatformAnthropic, targetType, false) {
+				if err := validateClaudeOAuthCustomBaseURLForbidden(s.cfg, PlatformAnthropic, targetType, extra); err != nil {
+					item.Action = "failed"
+					item.Error = err.Error()
+					result.Failed++
+					result.Items = append(result.Items, item)
+					continue
+				}
+				if IsClaudeOAuthPersistentIdentityEnabled() {
+					extra, _ = EnsureClaudePersistentIdentityExtra(extra, defaultName(src.Name, src.ID))
+				}
+				if IsClaudeOAuthTLSDefaultEnabled() {
+					if extra == nil {
+						extra = make(map[string]any)
+					}
+					if _, ok := extra["enable_tls_fingerprint"]; !ok {
+						extra["enable_tls_fingerprint"] = true
+					}
+				}
+			}
 			account := &Account{
 				Name:        defaultName(src.Name, src.ID),
 				Platform:    PlatformAnthropic,
@@ -390,9 +410,25 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 				Status:      status,
 				Schedulable: src.Schedulable,
 			}
-			if err := s.accountRepo.Create(ctx, account); err != nil {
+			var createErr error
+			if isClaudeOAuthGuardedAccount(PlatformAnthropic, targetType, false) {
+				claudeProxyPolicyBindMu.Lock()
+				if err := validateClaudeOAuthProxyPolicyWithRepo(ctx, s.cfg, s.proxyRepo, PlatformAnthropic, targetType, false, 0, proxyID, account.IsTLSFingerprintEnabled()); err != nil {
+					claudeProxyPolicyBindMu.Unlock()
+					item.Action = "failed"
+					item.Error = err.Error()
+					result.Failed++
+					result.Items = append(result.Items, item)
+					continue
+				}
+				createErr = s.accountRepo.Create(ctx, account)
+				claudeProxyPolicyBindMu.Unlock()
+			} else {
+				createErr = s.accountRepo.Create(ctx, account)
+			}
+			if createErr != nil {
 				item.Action = "failed"
-				item.Error = "create failed: " + err.Error()
+				item.Error = "create failed: " + createErr.Error()
 				result.Failed++
 				result.Items = append(result.Items, item)
 				continue
@@ -419,22 +455,60 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		}
 
 		// Update existing
+		effectiveProxyID := existing.ProxyID
+		if proxyID != nil {
+			effectiveProxyID = proxyID
+		}
+		if isClaudeOAuthGuardedAccount(PlatformAnthropic, targetType, existing.IsCredentialShadow()) {
+			if err := validateClaudeOAuthCustomBaseURLForbidden(s.cfg, PlatformAnthropic, targetType, extra); err != nil {
+				item.Action = "failed"
+				item.Error = err.Error()
+				result.Failed++
+				result.Items = append(result.Items, item)
+				continue
+			}
+			if IsClaudeOAuthPersistentIdentityEnabled() {
+				extra, _ = EnsureClaudePersistentIdentityExtra(extra, defaultName(src.Name, src.ID))
+			}
+			if IsClaudeOAuthTLSDefaultEnabled() {
+				if extra == nil {
+					extra = make(map[string]any)
+				}
+				if _, ok := extra["enable_tls_fingerprint"]; !ok {
+					extra["enable_tls_fingerprint"] = true
+				}
+			}
+		}
 		existing.Extra = extra
 		existing.Name = defaultName(src.Name, src.ID)
 		existing.Platform = PlatformAnthropic
 		existing.Type = targetType
 		existing.Credentials = credentials
-		if proxyID != nil {
-			existing.ProxyID = proxyID
-		}
+		existing.ProxyID = effectiveProxyID
 		existing.Concurrency = concurrency
 		existing.Priority = priority
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		var updateErr error
+		if isClaudeOAuthGuardedAccount(PlatformAnthropic, targetType, existing.IsCredentialShadow()) {
+			claudeProxyPolicyBindMu.Lock()
+			if err := validateClaudeOAuthProxyPolicyWithRepo(ctx, s.cfg, s.proxyRepo, PlatformAnthropic, targetType, existing.IsCredentialShadow(), existing.ID, effectiveProxyID, existing.IsTLSFingerprintEnabled()); err != nil {
+				claudeProxyPolicyBindMu.Unlock()
+				item.Action = "failed"
+				item.Error = err.Error()
+				result.Failed++
+				result.Items = append(result.Items, item)
+				continue
+			}
+			updateErr = s.accountRepo.Update(ctx, existing)
+			claudeProxyPolicyBindMu.Unlock()
+		} else {
+			updateErr = s.accountRepo.Update(ctx, existing)
+		}
+		if updateErr != nil {
 			item.Action = "failed"
-			item.Error = "update failed: " + err.Error()
+			item.Error = "update failed: " + updateErr.Error()
 			result.Failed++
 			result.Items = append(result.Items, item)
 			continue
@@ -1435,25 +1509,37 @@ func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account
 		if s.oauthService == nil {
 			return nil
 		}
-		tokenInfo, refreshErr := s.oauthService.RefreshAccountToken(ctx, account)
-		if refreshErr != nil {
-			err = refreshErr
+		if updated, handled, lockedErr := s.oauthService.RefreshAccountCredentialsLocked(ctx, account); handled {
+			if lockedErr != nil {
+				err = lockedErr
+			} else if updated != nil {
+				// RefreshAccountCredentialsLocked already persisted the rotated credentials
+				// under the distributed+local lock; return nil so callers do NOT re-write
+				// credentials outside the lock.
+				account.Credentials = updated.Credentials
+				return nil
+			}
 		} else {
-			// Preserve existing credentials
-			newCredentials = make(map[string]any)
-			for k, v := range account.Credentials {
-				newCredentials[k] = v
-			}
-			// Update token fields
-			newCredentials["access_token"] = tokenInfo.AccessToken
-			newCredentials["token_type"] = tokenInfo.TokenType
-			newCredentials["expires_in"] = tokenInfo.ExpiresIn
-			newCredentials["expires_at"] = tokenInfo.ExpiresAt
-			if tokenInfo.RefreshToken != "" {
-				newCredentials["refresh_token"] = tokenInfo.RefreshToken
-			}
-			if tokenInfo.Scope != "" {
-				newCredentials["scope"] = tokenInfo.Scope
+			tokenInfo, refreshErr := s.oauthService.RefreshAccountToken(ctx, account)
+			if refreshErr != nil {
+				err = refreshErr
+			} else {
+				// Preserve existing credentials
+				newCredentials = make(map[string]any)
+				for k, v := range account.Credentials {
+					newCredentials[k] = v
+				}
+				// Update token fields
+				newCredentials["access_token"] = tokenInfo.AccessToken
+				newCredentials["token_type"] = tokenInfo.TokenType
+				newCredentials["expires_in"] = tokenInfo.ExpiresIn
+				newCredentials["expires_at"] = tokenInfo.ExpiresAt
+				if tokenInfo.RefreshToken != "" {
+					newCredentials["refresh_token"] = tokenInfo.RefreshToken
+				}
+				if tokenInfo.Scope != "" {
+					newCredentials["scope"] = tokenInfo.Scope
+				}
 			}
 		}
 	case PlatformOpenAI:

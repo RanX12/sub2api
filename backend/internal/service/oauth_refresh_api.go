@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -173,11 +175,48 @@ func (api *OAuthRefreshAPI) getLocalLock(cacheKey string) *contextMutex {
 //  4. 调用 executor.Refresh() 执行平台特定刷新逻辑
 //  5. 设置 _token_version + 更新 DB
 //  6. 释放锁
+//
+// OwnedRefreshLockCache is an optional owner-token-safe distributed lock extension
+// implemented by repository.geminiTokenCache so an expired lock holder can never
+// delete another holder's refresh lock.
+type OwnedRefreshLockCache interface {
+	AcquireRefreshLockWithOwner(ctx context.Context, cacheKey, ownerToken string, ttl time.Duration) (bool, error)
+	ReleaseRefreshLockWithOwner(ctx context.Context, cacheKey, ownerToken string) error
+}
+
+func newRefreshLockOwnerToken() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("lock-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+// ForceRefresh 在分布式锁保护下强制刷新 OAuth token（跳过 NeedsRefresh 窗口检查），
+// 适用于管理员手动刷新、CRS 同步后刷新等显式强制刷新路径。
+func (api *OAuthRefreshAPI) ForceRefresh(
+	ctx context.Context,
+	account *Account,
+	executor OAuthRefreshExecutor,
+) (*OAuthRefreshResult, error) {
+	return api.refreshWithOptions(ctx, account, executor, 0, true)
+}
+
 func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	ctx context.Context,
 	account *Account,
 	executor OAuthRefreshExecutor,
 	refreshWindow time.Duration,
+) (*OAuthRefreshResult, error) {
+	return api.refreshWithOptions(ctx, account, executor, refreshWindow, false)
+}
+
+func (api *OAuthRefreshAPI) refreshWithOptions(
+	ctx context.Context,
+	account *Account,
+	executor OAuthRefreshExecutor,
+	refreshWindow time.Duration,
+	force bool,
 ) (*OAuthRefreshResult, error) {
 	if api == nil || api.accountRepo == nil {
 		return nil, errors.New("oauth refresh account repository is not configured")
@@ -200,8 +239,28 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 
 	// 1. 获取分布式锁
 	if api.tokenCache != nil {
-		acquired, lockErr := api.tokenCache.AcquireRefreshLock(ctx, cacheKey, api.lockTTL)
+		var (
+			acquired   bool
+			lockErr    error
+			ownerToken string
+		)
+		if ownedCache, ok := api.tokenCache.(OwnedRefreshLockCache); ok {
+			ownerToken = newRefreshLockOwnerToken()
+			acquired, lockErr = ownedCache.AcquireRefreshLockWithOwner(ctx, cacheKey, ownerToken, api.lockTTL)
+		} else {
+			acquired, lockErr = api.tokenCache.AcquireRefreshLock(ctx, cacheKey, api.lockTTL)
+		}
 		if lockErr != nil {
+			// Claude OAuth uses irreversible single-use refresh token rotation: when Redis
+			// is configured, never degrade to lockless refresh across instances.
+			if account.Platform == PlatformAnthropic && account.Type == AccountTypeOAuth {
+				slog.Error("claude_oauth_refresh_lock_failed_closed",
+					"account_id", account.ID,
+					"cache_key", cacheKey,
+					"error", lockErr,
+				)
+				return nil, fmt.Errorf("claude oauth refresh lock unavailable: %w", lockErr)
+			}
 			// Redis 错误，降级为无锁刷新（进程内互斥锁仍生效）
 			slog.Warn("oauth_refresh_lock_failed_degraded",
 				"account_id", account.ID,
@@ -212,13 +271,13 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			// 锁被其他 worker 持有
 			return &OAuthRefreshResult{LockHeld: true}, nil
 		} else {
-			defer api.releaseRefreshLock(ctx, cacheKey)
-			if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth {
+			defer api.releaseRefreshLock(ctx, cacheKey, ownerToken)
+			if (account.Platform == PlatformOpenAI || account.Platform == PlatformAnthropic) && account.Type == AccountTypeOAuth {
 				// Reserve lease time for the irreversible rotation's detached save,
 				// cache invalidation and lock release, including request-path calls.
 				budget := api.lockTTL - defaultOpenAIRefreshPersistTimeout - defaultRefreshRepositorySyncTimeout - defaultRefreshPostPersistCleanupTimeout - defaultRefreshLockReleaseTimeout - maxTokenRefreshLockSafetyMargin
 				if budget <= 0 {
-					return nil, &providerConfigurationRefreshError{err: errors.New("OpenAI OAuth refresh lock lease is too short for credential persistence")}
+					return nil, &providerConfigurationRefreshError{err: errors.New("OAuth refresh lock lease is too short for credential persistence")}
 				}
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(ctx, budget)
@@ -265,8 +324,8 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		return &OAuthRefreshResult{Account: freshAccount}, nil
 	}
 
-	// 3. 二次检查是否仍需刷新（另一条路径可能已刷新）
-	if !executor.NeedsRefresh(freshAccount, refreshWindow) {
+	// 3. 二次检查是否仍需刷新（另一条路径可能已刷新）；强制刷新跳过窗口检查
+	if !force && !executor.NeedsRefresh(freshAccount, refreshWindow) {
 		return &OAuthRefreshResult{
 			Account: freshAccount,
 		}, nil
@@ -294,6 +353,27 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			result.NewCredentials = newCredentials
 		}
 		return result, nil
+	}
+	if refreshErr == nil && hasClaudeRefreshCredentials(attemptedAccount, newCredentials) {
+		// Claude OAuth refresh tokens are single-use/rotating. Once Anthropic returns
+		// fresh tokens, ALWAYS persist them on a detached context so a caller timeout
+		// or disconnect can never discard the newly rotated refresh_token.
+		durableAccount, persistErr := persistClaudeRefreshCredentials(ctx, api.accountRepo, freshAccount, newCredentials)
+		if persistErr == nil && api.tokenCache != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultRefreshPostPersistCleanupTimeout)
+			defer cancel()
+			if err := api.tokenCache.DeleteAccessToken(cleanupCtx, cacheKey); err != nil {
+				slog.Warn("oauth_refresh_post_persist_cache_delete_failed", "account_id", account.ID, "error", err)
+			}
+		}
+		if persistErr != nil {
+			return nil, persistErr
+		}
+		return &OAuthRefreshResult{
+			Refreshed:      true,
+			NewCredentials: newCredentials,
+			Account:        durableAccount,
+		}, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// A provider implementation may ignore cancellation and return late
@@ -411,6 +491,28 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	}, nil
 }
 
+func hasClaudeRefreshCredentials(account *Account, credentials map[string]any) bool {
+	if account == nil || !account.IsAnthropicOAuthOrSetupToken() || credentials == nil {
+		return false
+	}
+	accessToken, _ := credentials["access_token"].(string)
+	return strings.TrimSpace(accessToken) != ""
+}
+
+func persistClaudeRefreshCredentials(parent context.Context, repo AccountRepository, freshAccount *Account, credentials map[string]any) (*Account, error) {
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), defaultOpenAIRefreshPersistTimeout)
+	defer cancel()
+	credentials["_token_version"] = time.Now().UnixMilli()
+	if err := persistAccountCredentials(persistCtx, repo, freshAccount, credentials); err != nil {
+		slog.Error("claude_oauth_refresh_detached_persist_failed", "account_id", freshAccount.ID, "error", err)
+		return nil, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: %v", errOAuthRefreshCredentialPersist, err)}
+	}
+	if current, err := repo.GetByID(persistCtx, freshAccount.ID); err == nil && current != nil {
+		return current, nil
+	}
+	return freshAccount, nil
+}
+
 func hasOpenAIRefreshCredentials(account *Account, credentials map[string]any) bool {
 	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
 		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() {
@@ -471,14 +573,24 @@ func persistOpenAIRefreshCredentials(parent context.Context, repo AccountReposit
 	return nil, false, &providerCycleContainmentRefreshError{err: fmt.Errorf("%w: OpenAI credentials changed repeatedly during persistence", errOAuthRefreshCredentialPersist)}
 }
 
-func (api *OAuthRefreshAPI) releaseRefreshLock(parent context.Context, cacheKey string) {
+func (api *OAuthRefreshAPI) releaseRefreshLock(parent context.Context, cacheKey, ownerToken string) {
 	cleanupParent := context.Background()
 	if parent != nil {
 		cleanupParent = context.WithoutCancel(parent)
 	}
 	ctx, cancel := context.WithTimeout(cleanupParent, defaultRefreshLockReleaseTimeout)
 	defer cancel()
-	if err := api.tokenCache.ReleaseRefreshLock(ctx, cacheKey); err != nil {
+	var err error
+	if ownerToken != "" {
+		if ownedCache, ok := api.tokenCache.(OwnedRefreshLockCache); ok {
+			err = ownedCache.ReleaseRefreshLockWithOwner(ctx, cacheKey, ownerToken)
+		} else {
+			err = api.tokenCache.ReleaseRefreshLock(ctx, cacheKey)
+		}
+	} else {
+		err = api.tokenCache.ReleaseRefreshLock(ctx, cacheKey)
+	}
+	if err != nil {
 		slog.Warn("oauth_refresh_lock_release_failed", "cache_key", cacheKey, "error", err)
 	}
 }

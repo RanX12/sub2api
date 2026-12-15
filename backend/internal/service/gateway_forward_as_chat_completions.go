@@ -37,6 +37,12 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	if err := rejectGeminiAccountOnAnthropicChain(account); err != nil {
 		return nil, err
 	}
+	if account != nil && account.IsAnthropicOAuthOrSetupToken() && IsClaudeAccountRuntimeBlocked(account.ID, time.Now()) {
+		return nil, &UpstreamFailoverError{
+			StatusCode:   http.StatusServiceUnavailable,
+			ResponseBody: []byte(`{"error":{"type":"server_error","message":"Claude OAuth account is temporarily cooled down by anti-ban risk guard"}}`),
+		}
+	}
 	if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
 		return nil, &UpstreamFailoverError{
 			StatusCode:   http.StatusServiceUnavailable,

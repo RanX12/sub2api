@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -253,7 +255,9 @@ func TestIdentityService_PersistedClaudeFingerprintSurvivesEvictionAndLocksOS(t 
 	fp2, err := svc.GetOrCreateFingerprintForAccount(context.Background(), account, newerWinHeaders)
 	require.NoError(t, err)
 	require.Equal(t, deviceID, fp2.ClientID)
-	require.Equal(t, "claude-cli/2.1.399 (external, claude-vscode)", fp2.UserAgent)
+	// Locked device profile upgrades CLI semver while preserving its locked client suffix ("(external, cli)")
+	// and OS/Arch/Runtime so teammate VSCode/JetBrains requests never flip the account's client identity.
+	require.Equal(t, "claude-cli/2.1.399 (external, cli)", fp2.UserAgent)
 	require.Equal(t, "MacOS", fp2.StainlessOS)
 	require.Equal(t, "arm64", fp2.StainlessArch)
 
@@ -589,4 +593,72 @@ func TestIsClaudeOAuthBlockedByStrictProxy_HonorsGlobalTLSDefault(t *testing.T) 
 		Proxy:    &Proxy{ID: proxyID, Protocol: "https", Status: StatusActive},
 	}
 	require.True(t, isClaudeOAuthBlockedByStrictProxy(cfg, accHTTPS, now))
+}
+
+func TestClaudeOAuth_NormalizesAcceptLanguageAndStandaloneSessionHeader(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prev := IsClaudeOAuthPersistentIdentityEnabled()
+	SetClaudeOAuthPersistentIdentityEnabled(true)
+	defer SetClaudeOAuthPersistentIdentityEnabled(prev)
+
+	cache := newClaudeMemoryIdentityCache()
+	svc := &GatewayService{
+		cfg:             &config.Config{},
+		identityService: NewIdentityService(cache),
+	}
+	oauthAcc := &Account{
+		ID:       91,
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			claudeFPExtraUserID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			claudeFPExtraOS:     "MacOS",
+			claudeFPExtraArch:   "arm64",
+			claudeFPExtraLocked: true,
+		},
+	}
+
+	rawSess := "11111111-2222-4333-8444-555555555555"
+	expectedSess := generateUUIDFromSeed("91::" + rawSess)
+
+	// 1. /v1/messages OAuth without metadata.user_id (e.g. max_tokens=1 probe)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("User-Agent", "claude-cli/2.1.321 (external, cli)")
+	c.Request.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	c.Request.Header.Set("X-Claude-Code-Session-Id", rawSess)
+	probeBody := []byte(`{"model":"claude-haiku-4-5-20251001","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`)
+
+	req, _, err := svc.buildUpstreamRequest(context.Background(), c, oauthAcc, probeBody, "tok", "oauth", "claude-haiku-4-5-20251001", false, false)
+	require.NoError(t, err)
+	require.Equal(t, "*", getHeaderRaw(req.Header, "accept-language"))
+	require.Equal(t, []string{"*"}, req.Header["accept-language"])
+	require.Empty(t, req.Header["Accept-Language"])
+	require.Equal(t, expectedSess, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
+
+	// 2. /v1/messages/count_tokens OAuth without metadata.user_id
+	ctReq, _, err := svc.buildCountTokensRequest(context.Background(), c, oauthAcc, probeBody, "tok", "oauth", "claude-haiku-4-5-20251001", false)
+	require.NoError(t, err)
+	require.Equal(t, "*", getHeaderRaw(ctReq.Header, "accept-language"))
+	require.Equal(t, expectedSess, getHeaderRaw(ctReq.Header, "X-Claude-Code-Session-Id"))
+
+	// 3. When client omits Accept-Language, do not inject one
+	w2 := httptest.NewRecorder()
+	c2, _ := gin.CreateTestContext(w2)
+	c2.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c2.Request.Header.Set("User-Agent", "claude-cli/2.1.321 (external, cli)")
+	reqNoLang, _, err := svc.buildUpstreamRequest(context.Background(), c2, oauthAcc, probeBody, "tok", "oauth", "claude-haiku-4-5-20251001", false, false)
+	require.NoError(t, err)
+	require.Empty(t, getHeaderRaw(reqNoLang.Header, "accept-language"))
+
+	// 4. API key account keeps client Accept-Language untouched
+	apiKeyAcc := &Account{
+		ID:       92,
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeAPIKey,
+	}
+	apiReq, _, err := svc.buildUpstreamRequest(context.Background(), c, apiKeyAcc, probeBody, "sk-ant-test", "apikey", "claude-haiku-4-5-20251001", false, false)
+	require.NoError(t, err)
+	require.Equal(t, "zh-CN,zh;q=0.9,en;q=0.8", getHeaderRaw(apiReq.Header, "accept-language"))
 }

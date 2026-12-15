@@ -17,6 +17,7 @@ import (
 const stickySessionPrefix = "sticky_session:"
 const openAIResponsesSessionWindowPrefix = "openai_responses_session_window:"
 const liveCallPrefix = "live:call:"
+const claudeArtifactOwnerPrefix = "claude:artifact_owner:"
 
 type gatewayCache struct {
 	rdb *redis.Client
@@ -68,6 +69,54 @@ func (c *gatewayCache) RefreshSessionTTL(ctx context.Context, groupID int64, ses
 func (c *gatewayCache) DeleteSessionAccountID(ctx context.Context, groupID int64, sessionHash string) error {
 	key := buildSessionKey(groupID, sessionHash)
 	return c.rdb.Del(ctx, key).Err()
+}
+
+func (c *gatewayCache) GetClaudeArtifactOwner(ctx context.Context, kind, key string) (int64, error) {
+	if c == nil || c.rdb == nil || kind == "" || key == "" {
+		return 0, nil
+	}
+	accountID, err := c.rdb.Get(ctx, claudeArtifactOwnerPrefix+kind+":"+key).Int64()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return accountID, nil
+}
+
+var claimOrRefreshClaudeArtifactOwnerScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if current == false or current == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+  return tonumber(ARGV[1])
+end
+return tonumber(current) or 0
+`)
+
+func (c *gatewayCache) ClaimClaudeArtifactOwner(ctx context.Context, kind, key string, accountID int64, ttl time.Duration) (int64, error) {
+	if c == nil || c.rdb == nil || kind == "" || key == "" || accountID <= 0 || ttl <= 0 {
+		return accountID, nil
+	}
+	res, err := claimOrRefreshClaudeArtifactOwnerScript.Run(
+		ctx,
+		c.rdb,
+		[]string{claudeArtifactOwnerPrefix + kind + ":" + key},
+		strconv.FormatInt(accountID, 10),
+		ttl.Milliseconds(),
+	).Int64()
+	if err != nil {
+		return 0, err
+	}
+	return res, nil
+}
+
+func (c *gatewayCache) SetClaudeArtifactOwner(ctx context.Context, kind, key string, accountID int64, ttl time.Duration) error {
+	if c == nil || c.rdb == nil || kind == "" || key == "" || accountID <= 0 || ttl <= 0 {
+		return nil
+	}
+	_, err := c.ClaimClaudeArtifactOwner(ctx, kind, key, accountID, ttl)
+	return err
 }
 
 // compareAndBindStickySessionScript writes the served account unless another

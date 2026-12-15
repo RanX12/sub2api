@@ -2659,6 +2659,44 @@ func (r *accountRepository) ClearTempUnschedulable(ctx context.Context, id int64
 	return nil
 }
 
+// ClearTempUnschedulableIfNotRiskGuard atomically clears temp_unschedulable fields
+// ONLY when no active risk-guard cooldown (claude_risk_guard: / openai_degradation_guard:)
+// is currently stored, eliminating the read-then-clear TOCTOU race during auto-recovery.
+func (r *accountRepository) ClearTempUnschedulableIfNotRiskGuard(ctx context.Context, id int64) (bool, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.ClearTempUnschedulableIfNotRiskGuard(ctx, id)
+	}
+	res, err := r.sql.ExecContext(ctx, `
+		UPDATE accounts
+		SET temp_unschedulable_until = NULL,
+			temp_unschedulable_reason = NULL,
+			updated_at = NOW()
+		WHERE id = $1
+			AND deleted_at IS NULL
+			AND (
+				temp_unschedulable_until IS NULL
+				OR temp_unschedulable_until <= NOW()
+				OR temp_unschedulable_reason IS NULL
+				OR (
+					temp_unschedulable_reason NOT LIKE '%claude_risk_guard:%'
+					AND temp_unschedulable_reason NOT LIKE '%openai_degradation_guard:%'
+				)
+			)
+	`, id)
+	if err != nil {
+		return false, err
+	}
+	rows, _ := res.RowsAffected()
+	if rows <= 0 {
+		return false, nil
+	}
+	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear temp unschedulable failed: account=%d err=%v", id, err)
+	}
+	r.syncSchedulerAccountSnapshot(ctx, id)
+	return true, nil
+}
+
 func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearRateLimit(ctx, id)

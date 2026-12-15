@@ -148,6 +148,29 @@ if systemctl list-unit-files | grep -q "^${SERVICE_NAME}\.service"; then
 
   if [[ "${HEALTHY}" -eq 1 ]]; then
     echo "[OK] ${SERVICE_NAME} updated and passed health check."
+    CONFIG_FILE="/etc/sub2api/config.yaml"
+    if [[ -f "${CONFIG_FILE}" ]]; then
+      MISSING_KEYS=()
+      for key in \
+        claude_oauth_strict_proxy \
+        max_claude_oauth_accounts_per_proxy \
+        claude_oauth_strict_official_client \
+        claude_oauth_persistent_identity \
+        claude_oauth_block_cross_account_history \
+        claude_oauth_strict_local_cache_guard \
+        claude_oauth_disable_side_channel_probes \
+        claude_oauth_enforce_runtime_limits \
+        claude_oauth_human_pacing \
+        claude_risk_guard; do
+        if ! grep -Eq "^[[:space:]]*${key}:" "${CONFIG_FILE}"; then
+          MISSING_KEYS+=("${key}")
+        fi
+      done
+      if [[ "${#MISSING_KEYS[@]}" -gt 0 ]]; then
+        echo "[WARN] ${CONFIG_FILE} is missing Claude anti-ban config keys: ${MISSING_KEYS[*]}" >&2
+        echo "[WARN] Sync the latest Claude guardrail section from deploy/vps/config.openai-vps.yaml and restart ${SERVICE_NAME}." >&2
+      fi
+    fi
   else
     echo "[ERROR] Update verification failed! Rolling back..." >&2
     journalctl -u "${SERVICE_NAME}" -n 30 --no-pager >&2 || true

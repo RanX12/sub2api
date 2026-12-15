@@ -1115,6 +1115,16 @@ func (s *AccountTestService) buildAnthropicUpstreamModelsRequest(ctx context.Con
 	betaHeader := ""
 
 	if account.IsOAuth() {
+		if IsClaudeOAuthDisableSideChannelProbesEnabled() {
+			return nil, newUpstreamModelSyncUnsupportedError(
+				"Claude OAuth upstream model sync is disabled for anti-ban protection (use built-in model catalog)", nil,
+			)
+		}
+		if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
+			return nil, newUpstreamModelSyncConfigError(
+				"Claude OAuth account lacks an active uTLS-compatible residential proxy; refusing upstream model sync", nil,
+			)
+		}
 		accessToken := strings.TrimSpace(account.GetCredential("access_token"))
 		if accessToken == "" && s.claudeTokenProvider != nil {
 			token, tokenErr := s.claudeTokenProvider.GetAccessToken(ctx, account)
@@ -1154,18 +1164,65 @@ func (s *AccountTestService) buildAnthropicUpstreamModelsRequest(ctx context.Con
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid Anthropic model list URL", err)
 	}
-	for key, value := range claude.DefaultHeaders() {
-		req.Header.Set(key, value)
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-	req.Header.Set("anthropic-beta", betaHeader)
-	if authHeaderName != "" {
-		req.Header.Set(authHeaderName, authHeaderValue)
+	if account.IsAnthropicOAuthOrSetupToken() {
+		for key, value := range claude.DefaultHeaders() {
+			setHeaderRaw(req.Header, resolveWireCasing(key), value)
+		}
+		var fp *Fingerprint
+		if s.identityCache != nil {
+			if cached, cacheErr := s.identityCache.GetFingerprint(ctx, account.ID); cacheErr == nil && cached != nil {
+				fp = cached
+			}
+		}
+		if fp == nil {
+			fp = ExtractPersistedClaudeFingerprint(account)
+		}
+		if fp != nil {
+			if fp.UserAgent != "" {
+				setHeaderRaw(req.Header, "User-Agent", fp.UserAgent)
+			}
+			if fp.StainlessLang != "" {
+				setHeaderRaw(req.Header, "X-Stainless-Lang", fp.StainlessLang)
+			}
+			if fp.StainlessPackageVersion != "" {
+				setHeaderRaw(req.Header, "X-Stainless-Package-Version", fp.StainlessPackageVersion)
+			}
+			if fp.StainlessOS != "" {
+				setHeaderRaw(req.Header, "X-Stainless-OS", fp.StainlessOS)
+			}
+			if fp.StainlessArch != "" {
+				setHeaderRaw(req.Header, "X-Stainless-Arch", fp.StainlessArch)
+			}
+			if fp.StainlessRuntime != "" {
+				setHeaderRaw(req.Header, "X-Stainless-Runtime", fp.StainlessRuntime)
+			}
+			if fp.StainlessRuntimeVersion != "" {
+				setHeaderRaw(req.Header, "X-Stainless-Runtime-Version", fp.StainlessRuntimeVersion)
+			}
+			if fp.App != "" {
+				setHeaderRaw(req.Header, "x-app", fp.App)
+			}
+		}
+		setHeaderRaw(req.Header, "Accept", "application/json")
+		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
+		setHeaderRaw(req.Header, "anthropic-beta", betaHeader)
+		if authHeaderName != "" {
+			setHeaderRaw(req.Header, "authorization", authHeaderValue)
+		}
 	} else {
-		// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer，其余保持
-		// extra/default 行为。
-		setAnthropicAPIKeyAuthHeader(req.Header, account, apiKeyAuthToken, normalizedBaseURL)
+		for key, value := range claude.DefaultHeaders() {
+			req.Header.Set(key, value)
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("anthropic-version", "2023-06-01")
+		req.Header.Set("anthropic-beta", betaHeader)
+		if authHeaderName != "" {
+			req.Header.Set(authHeaderName, authHeaderValue)
+		} else {
+			// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer，其余保持
+			// extra/default 行为。
+			setAnthropicAPIKeyAuthHeader(req.Header, account, apiKeyAuthToken, normalizedBaseURL)
+		}
 	}
 	// 账号级请求头覆写：模型列表探测与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)

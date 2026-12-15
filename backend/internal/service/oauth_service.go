@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -46,9 +47,58 @@ type ClaudeOAuthClient interface {
 
 // OAuthService handles OAuth authentication flows
 type OAuthService struct {
-	sessionStore *oauth.SessionStore
-	proxyRepo    ProxyRepository
-	oauthClient  ClaudeOAuthClient
+	sessionStore    *oauth.SessionStore
+	proxyRepo       ProxyRepository
+	oauthClient     ClaudeOAuthClient
+	refreshCoordMu  sync.RWMutex
+	refreshAPI      *OAuthRefreshAPI
+	refreshExecutor OAuthRefreshExecutor
+}
+
+// SetRefreshCoordinator attaches the unified OAuthRefreshAPI + Claude executor so
+// manual/batch admin refreshes and CRS sync share the exact same distributed lock
+// and detached-context rotation persistence as background and request-path refreshes.
+func (s *OAuthService) SetRefreshCoordinator(api *OAuthRefreshAPI, executor OAuthRefreshExecutor) {
+	if s == nil {
+		return
+	}
+	s.refreshCoordMu.Lock()
+	s.refreshAPI = api
+	s.refreshExecutor = executor
+	s.refreshCoordMu.Unlock()
+}
+
+// RefreshAccountCredentialsLocked performs a force refresh under the unified
+// distributed + local lock and persists rotated credentials atomically.
+// Returns (updatedAccount, true, nil) when handled by the unified coordinator,
+// or (nil, false, nil) when no coordinator is configured (unit tests).
+func (s *OAuthService) RefreshAccountCredentialsLocked(ctx context.Context, account *Account) (*Account, bool, error) {
+	if s == nil || account == nil {
+		return nil, false, nil
+	}
+	s.refreshCoordMu.RLock()
+	api := s.refreshAPI
+	exec := s.refreshExecutor
+	s.refreshCoordMu.RUnlock()
+	if api == nil || exec == nil {
+		return nil, false, nil
+	}
+	// ForceRefresh skips the proactive NeedsRefresh window while still acquiring
+	// the exact same local+Redis lock and detached persistence.
+	res, err := api.ForceRefresh(ctx, account, exec)
+	if err != nil {
+		return nil, true, err
+	}
+	if res == nil {
+		return nil, true, fmt.Errorf("oauth refresh returned empty result")
+	}
+	if res.LockHeld {
+		return nil, true, infraerrors.Conflict("CLAUDE_REFRESH_IN_PROGRESS", "token refresh for this Claude account is already in progress; please retry in a few seconds")
+	}
+	if !res.Refreshed {
+		return nil, true, fmt.Errorf("claude oauth refresh did not execute (account may be inactive or non-refreshable)")
+	}
+	return res.Account, true, nil
 }
 
 // NewOAuthService creates a new OAuth service

@@ -360,14 +360,11 @@ func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account,
 	}
 
 	metaUserID := strings.TrimSpace(gjson.GetBytes(body, "metadata.user_id").String())
-	sysPreview := strings.TrimSpace(extractSystemPreviewFromBody(body))
-
-	// Truncate preview to keep logs sane.
-	if len(sysPreview) > 300 {
-		sysPreview = sysPreview[:300] + "..."
+	metaUserIDSummary := "<empty>"
+	if metaUserID != "" {
+		metaUserIDSummary = "sha256:" + hashClaudeArtifact(metaUserID)[:12]
 	}
-	sysPreview = strings.ReplaceAll(sysPreview, "\n", "\\n")
-	sysPreview = strings.ReplaceAll(sysPreview, "\r", "\\r")
+	sysPreview := strings.TrimSpace(extractSystemPreviewFromBody(body))
 
 	aid := int64(0)
 	aname := ""
@@ -376,15 +373,24 @@ func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account,
 		aname = account.Name
 	}
 
+	safeURL := ""
+	if req.URL != nil {
+		u := *req.URL
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		safeURL = u.String()
+	}
+
 	return fmt.Sprintf(
-		"url=%s account=%d(%s) tokenType=%s mimic=%t meta.user_id=%q system.preview=%q headers={%s}",
-		req.URL.String(),
+		"url=%s account=%d(%s) tokenType=%s mimic=%t meta.user_id=%q system.len=%d headers={%s}",
+		safeURL,
 		aid,
 		aname,
 		tokenType,
 		mimicClaudeCode,
-		metaUserID,
-		sysPreview,
+		metaUserIDSummary,
+		len(sysPreview),
 		strings.Join(h, " "),
 	)
 }
@@ -919,6 +925,7 @@ type GatewayService struct {
 	tlsFPProfileService   *TLSFingerprintProfileService
 	balanceNotifyService  *BalanceNotifyService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+	claudeHistoryGuard    *ClaudeHistoryGuard
 }
 
 // NewGatewayService creates a new GatewayService
@@ -991,6 +998,7 @@ func NewGatewayService(
 		compositeResolver:     compositeResolver,
 		balanceNotifyService:  balanceNotifyService,
 		userPlatformQuotaRepo: userPlatformQuotaRepo,
+		claudeHistoryGuard:    NewClaudeHistoryGuard(cache),
 	}
 	if compositeResolver != nil {
 		compositeResolver.SetModelOwnershipResolver(svc.resolveCompositeModelOwnership)
@@ -1010,6 +1018,15 @@ func NewGatewayService(
 	return svc
 }
 
+// ResolveClaudePinnedOwner inspects headers and request body and returns the known
+// Claude OAuth account ID that owns this session or conversation history (0 if unknown).
+func (s *GatewayService) ResolveClaudePinnedOwner(ctx context.Context, headers http.Header, body []byte) (int64, string) {
+	if s == nil || s.claudeHistoryGuard == nil || s.cfg == nil || !s.cfg.Gateway.ClaudeOAuthBlockCrossAccountHistory {
+		return 0, ""
+	}
+	return s.claudeHistoryGuard.ResolvePinnedOwner(ctx, headers, body)
+}
+
 // GenerateSessionHash 从预解析请求计算粘性会话 hash
 func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 	if parsed == nil {
@@ -1020,16 +1037,14 @@ func (s *GatewayService) GenerateSessionHash(parsed *ParsedRequest) string {
 	if parsed.MetadataUserID != "" {
 		uid := ParseMetadataUserID(parsed.MetadataUserID)
 		if uid != nil && uid.SessionID != "" {
-			slog.Info("sticky.hash_source",
+			slog.Debug("sticky.hash_source",
 				"source", "metadata_user_id",
-				"session_id", uid.SessionID,
-				"device_id", uid.DeviceID,
+				"session_hash", shortSessionHash(uid.SessionID),
 				"is_new_format", uid.IsNewFormat,
 			)
 			return uid.SessionID
 		}
-		slog.Info("sticky.hash_metadata_parse_failed",
-			"metadata_user_id", parsed.MetadataUserID,
+		slog.Debug("sticky.hash_metadata_parse_failed",
 			"parsed_nil", uid == nil,
 		)
 	}

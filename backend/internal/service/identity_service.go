@@ -142,7 +142,9 @@ type Fingerprint struct {
 	StainlessArch           string
 	StainlessRuntime        string
 	StainlessRuntimeVersion string
-	UpdatedAt               int64 `json:",omitempty"` // Unix timestamp，用于判断是否需要续期TTL
+	App                     string `json:",omitempty"`
+	UASuffix                string `json:",omitempty"`
+	UpdatedAt               int64  `json:",omitempty"` // Unix timestamp，用于判断是否需要续期TTL
 }
 
 // IdentityCache defines cache operations for identity service
@@ -218,6 +220,14 @@ func (s *IdentityService) GetOrCreateFingerprintForAccount(ctx context.Context, 
 					cached.StainlessPackageVersion = persisted.StainlessPackageVersion
 					needWrite = true
 				}
+				if persisted.App != "" && cached.App != persisted.App {
+					cached.App = persisted.App
+					needWrite = true
+				}
+				if persisted.UASuffix != "" && cached.UASuffix != persisted.UASuffix {
+					cached.UASuffix = persisted.UASuffix
+					needWrite = true
+				}
 			}
 		}
 
@@ -231,7 +241,7 @@ func (s *IdentityService) GetOrCreateFingerprintForAccount(ctx context.Context, 
 			poisoned := cached.UserAgent
 			if uaAcceptable {
 				if locked {
-					cached.UserAgent = clientUA
+					cached.UserAgent = upgradeClaudeUAVersionPreservingSuffix(defaultFingerprint().UserAgent, clientUA, cached.UASuffix)
 				} else {
 					mergeHeadersIntoFingerprint(cached, headers)
 				}
@@ -244,18 +254,26 @@ func (s *IdentityService) GetOrCreateFingerprintForAccount(ctx context.Context, 
 				account.ID, poisoned, cached.UserAgent)
 		} else if uaAcceptable && isNewerVersion(clientUA, cached.UserAgent) {
 			if locked {
-				// Locked device profile: only upgrade CLI version, never drift OS/Arch/Runtime.
-				cached.UserAgent = clientUA
+				// Locked device profile: only upgrade CLI semver, preserve locked client suffix & OS/Arch/Runtime.
+				cached.UserAgent = upgradeClaudeUAVersionPreservingSuffix(cached.UserAgent, clientUA, cached.UASuffix)
 			} else {
 				mergeHeadersIntoFingerprint(cached, headers)
 			}
 			needWrite = true
-			logger.LegacyPrintf("service.identity", "Updated fingerprint for account %d: %s (locked=%v)", account.ID, clientUA, locked)
+			logger.LegacyPrintf("service.identity", "Updated fingerprint for account %d: %s (locked=%v)", account.ID, cached.UserAgent, locked)
 		}
 
 		if flooredUA, changed := floorClaudeCLIUserAgentVersion(cached.UserAgent); changed {
 			cached.UserAgent = flooredUA
 			needWrite = true
+		}
+		// Enforce locked UA suffix even on pre-existing cached fingerprints when no
+		// newer client version triggered an upgrade (e.g. legacy cached "(external, claude-vscode)").
+		if locked && cached.UASuffix != "" {
+			if enforcedUA := upgradeClaudeUAVersionPreservingSuffix(cached.UserAgent, cached.UserAgent, cached.UASuffix); enforcedUA != "" && enforcedUA != cached.UserAgent {
+				cached.UserAgent = enforcedUA
+				needWrite = true
+			}
 		}
 
 		if !needWrite && time.Since(time.Unix(cached.UpdatedAt, 0)) > 24*time.Hour {
@@ -276,7 +294,11 @@ func (s *IdentityService) GetOrCreateFingerprintForAccount(ctx context.Context, 
 	if persisted != nil {
 		fp = persisted
 		if uaAcceptable && isNewerVersion(clientUA, fp.UserAgent) {
-			fp.UserAgent = clientUA
+			if locked {
+				fp.UserAgent = upgradeClaudeUAVersionPreservingSuffix(fp.UserAgent, clientUA, fp.UASuffix)
+			} else {
+				fp.UserAgent = clientUA
+			}
 		}
 		if flooredUA, changed := floorClaudeCLIUserAgentVersion(fp.UserAgent); changed {
 			fp.UserAgent = flooredUA
@@ -481,6 +503,9 @@ func (s *IdentityService) ApplyFingerprint(req *http.Request, fp *Fingerprint) {
 	if fp.StainlessRuntimeVersion != "" {
 		setHeaderRaw(req.Header, "X-Stainless-Runtime-Version", fp.StainlessRuntimeVersion)
 	}
+	if fp.App != "" {
+		setHeaderRaw(req.Header, "x-app", fp.App)
+	}
 }
 
 // RewriteUserID 重写body中的metadata.user_id
@@ -490,9 +515,12 @@ func (s *IdentityService) ApplyFingerprint(req *http.Request, fp *Fingerprint) {
 // 重要：此函数使用 json.RawMessage 保留其他字段的原始字节，
 // 避免重新序列化导致 thinking 块等内容被修改。
 func (s *IdentityService) RewriteUserID(body []byte, accountID int64, accountUUID, cachedClientID, fingerprintUA string) ([]byte, error) {
-	if len(body) == 0 || accountUUID == "" || cachedClientID == "" {
+	if len(body) == 0 || cachedClientID == "" {
 		return body, nil
 	}
+	// Never skip rewriting when accountUUID is empty (e.g., setup-token or native import
+	// without ~/.claude.json): always replace client's raw device_id / foreign account_uuid
+	// and deterministically map session_id so multi-user device IDs never leak upstream.
 
 	metadata := gjson.GetBytes(body, "metadata")
 	if !metadata.Exists() || metadata.Type == gjson.Null {

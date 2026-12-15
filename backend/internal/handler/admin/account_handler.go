@@ -101,6 +101,14 @@ func NewAccountHandler(
 	rpmCache service.RPMCache,
 	tokenCacheInvalidator service.TokenCacheInvalidator,
 ) *AccountHandler {
+	if accountTestService != nil {
+		if rateLimitService != nil {
+			accountTestService.SetRateLimitService(rateLimitService)
+		}
+		if accountUsageService != nil && accountUsageService.IdentityCache() != nil {
+			accountTestService.SetIdentityCache(accountUsageService.IdentityCache())
+		}
+	}
 	return &AccountHandler{
 		adminService:            adminService,
 		oauthService:            oauthService,
@@ -1513,7 +1521,26 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			newCredentials["base_url"] = baseURL
 		}
 	} else {
-		// Use Anthropic/Claude OAuth service to refresh token
+		// Use Anthropic/Claude OAuth service to refresh token.
+		// Prefer the unified RefreshAccountCredentialsLocked path so manual/batch refreshes
+		// share the exact same distributed + local lock and detached-context rotation persistence
+		// as background and request-path refreshes.
+		if updatedAccount, handled, lockedErr := h.oauthService.RefreshAccountCredentialsLocked(ctx, account); handled {
+			if lockedErr != nil {
+				return nil, "", lockedErr
+			}
+			if updatedAccount != nil {
+				service.AfterAccountCommit(ctx, func(ctx context.Context) {
+					if h.tokenCacheInvalidator != nil {
+						if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(ctx, updatedAccount); invalidateErr != nil {
+							log.Printf("[WARN] Failed to invalidate token cache for account %d: %v", updatedAccount.ID, invalidateErr)
+						}
+					}
+				})
+				return updatedAccount, "", nil
+			}
+		}
+
 		tokenInfo, err := h.oauthService.RefreshAccountToken(ctx, account)
 		if err != nil {
 			return nil, "", err

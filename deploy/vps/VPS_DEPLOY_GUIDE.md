@@ -110,7 +110,9 @@ sudo journalctl -u sub2api -n 80 --no-pager | grep -iE "admin|password|email"
 - **强制仅放行官方 Claude Code（CLI / VSCode / JetBrains）**：`claude_oauth_strict_official_client: true`，任何第三方客户端（Cursor/OpenCode/普通聊天）或 OpenAI 协议桥接请求在触碰 Claude OAuth 账号前即被拒绝；
 - **OAuth 换取/刷新链路与业务链路同栈 uTLS**：刷新 Token 与 `/v1/messages` 统一使用 Node.js 24.x uTLS，彻底移除 `ImpersonateChrome` 与 `axios` UA 冲突；
 - **持久化异构设备画像（落 PostgreSQL）**：每个账号拥有独立且永久固化的 `device_id` + `OS/Arch/Runtime`，Redis 重启/48MB 淘汰不丢指纹，且锁死 OS/Arch 防止团队多人跨平台请求导致漂移；
-- **旁路清洗与 403/风险阶梯熔断**：默认禁用高危 `CookieAuth`、取消 Claude 403 同号重试 5 次、默认纯被动采样用量、`/v1/messages/count_tokens` 走本地估算、测试连接复用持久化设备画像与真实计费归因块、触发第三方警告/隐式 429/WAF 时自动按 `2h → 12h → 48h` 阶梯冷冻。
+- **旁路清洗与 403/风险阶梯熔断**：默认禁用高危 `CookieAuth` 与管理端旁路（`claude_oauth_disable_side_channel_probes: true`，且即使开启也强制走严格代理 + uTLS）、禁止 `custom_base_url`、取消 Claude 403 同号重试 5 次、默认纯被动采样用量、`/v1/messages/count_tokens` 走本地估算、测试连接复用持久化设备画像与真实计费归因块且绝不提前解冻风险冷却、进程内快速阻断 + 重启保留冷却阶梯（`2h → 12h → 48h`）；
+- **跨账号历史拦截与本地缓存卫士**：`claude_oauth_block_cross_account_history: true` + `claude_oauth_strict_local_cache_guard: true`，全程追踪 `session_id` / `thinking.signature` / `redacted_thinking` / `tool_use.id` / `container.id` / 对话首轮锚点归属（内存 + Redis 7 天持久化），检测到其他账户历史或本地未清理缓存（`~/.claude.json` 异源 `account_uuid`、`~/.claude/projects` 旧对话 `--resume`、header/body 会话不一致、外部 `file_id`）**直接拒绝通行且禁止跨号 failover**；
+- **拟人化真实用户模拟**：`claude_oauth_human_pacing`（真实用户消息最小间隔 + 三角分布非均匀抖动 + 工具回合轻抖动 + 单号每小时新会话上限）、全账号锁定 Node.js 24.x uTLS 同栈设备画像 + `x-app` + `UA 后缀` + `cc_entrypoint` + `X-Claude-Code-Session-Id` 一致性，且对存量账号强制应用运行期并发/会话/RPM 上限（`claude_oauth_enforce_runtime_limits: true`）。
 
 ### 两种推荐登录方式（严禁使用 CookieAuth）
 
@@ -173,3 +175,7 @@ sudo journalctl -u sub2api -n 80 --no-pager | grep -iE "admin|password|email"
    - 避免成员首次启动 CLI 或 VSCode / JetBrains 插件时弹出官方浏览器 OAuth 登录向导。
 3. **VSCode / JetBrains 官方 Claude Code 插件**：
    - 插件会直接复用 `~/.claude/settings.json` 与 `~/.claude.json` 中的环境变量和引导状态，配置完成后重启 IDE 即可生效。
+4. **切入 Sub2API 前必做的本地缓存清理清单（防旧账号残留触发关联封号）**：
+   - **删除原机 OAuth 凭证**：`rm -f ~/.claude/.credentials.json`（及 macOS Keychain 中的 `Claude Code-credentials`），避免原机 CLI 与 Sub2API 同时刷新单次 `refresh_token` 触发双 IP 冲突；
+   - **清理 `~/.claude.json` 中的 `oauthAccount` 字段**：仅保留 `{"hasCompletedOnboarding": true}`，避免旧个人账号的 `accountUuid` 随 `metadata.user_id` 泄漏；
+   - **不要 `--resume` / `--continue` 切换前的旧会话**：旧 `~/.claude/projects/**/*.jsonl` 里的 `thinking.signature` / `redacted_thinking` / `tool_use.id` 归属于原账号，切到 Sub2API 后请直接执行 `/clear` 开启全新会话（服务端也会自动拦截误发的跨账号历史）。

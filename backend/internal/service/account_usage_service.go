@@ -390,6 +390,13 @@ func NewAccountUsageService(
 	}
 }
 
+func (s *AccountUsageService) IdentityCache() IdentityCache {
+	if s == nil {
+		return nil
+	}
+	return s.identityCache
+}
+
 func supportsAnthropicPassiveUsage(account *Account) bool {
 	return account != nil && account.IsAnthropicOAuthOrSetupToken()
 }

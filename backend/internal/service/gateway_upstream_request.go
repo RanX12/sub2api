@@ -79,6 +79,9 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 			return nil, nil, fmt.Errorf("account %d (%s) has no anthropic base url and cannot default to api.anthropic.com", account.ID, account.Platform)
 		}
 	} else if account.IsCustomBaseURLEnabled() {
+		if account.IsAnthropicOAuthOrSetupToken() {
+			return nil, nil, fmt.Errorf("custom_base_url is forbidden for Claude OAuth account %d (refusing to send OAuth bearer or proxy credentials to third-party relay)", account.ID)
+		}
 		customURL := account.GetCustomBaseURL()
 		if customURL == "" {
 			return nil, nil, fmt.Errorf("custom_base_url is enabled but not configured for account %d", account.ID)
@@ -101,8 +104,14 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	if s.settingService != nil {
 		enableFP, enableMPT, _ = s.settingService.GetGatewayForwardingSettings(ctx)
 	}
+	// When persistent Claude identity is active, always enforce fingerprint unification
+	// and metadata rewriting so admin UI toggles cannot accidentally leak raw user headers/IDs.
+	if account.IsAnthropicOAuthOrSetupToken() && IsClaudeOAuthPersistentIdentityEnabled() {
+		enableFP = true
+		enableMPT = false
+	}
 	if account.IsOAuth() && s.identityService != nil {
-		// 1. 获取或创建指纹（优先从 PostgreSQL 持久化设备画像恢复，并锁定 OS/Arch/Runtime 防漂移）
+		// 1. 获取或创建指纹（优先从 PostgreSQL 持久化设备画像恢复，并锁定 OS/Arch/Runtime/App 防漂移）
 		fp, err := s.identityService.GetOrCreateFingerprintForAccount(ctx, account, clientHeaders)
 		if err != nil {
 			logger.LegacyPrintf("service.gateway", "Warning: failed to get fingerprint for account %d: %v", account.ID, err)
@@ -112,15 +121,12 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 				fingerprint = fp
 			}
 
-			// 2. 重写metadata.user_id（需要指纹中的ClientID和账号的account_uuid）
-			// 如果启用了会话ID伪装，会在重写后替换 session 部分为固定值
-			// 当 metadata 透传开启时跳过重写
-			if !enableMPT {
-				accountUUID := account.GetExtraString("account_uuid")
-				if accountUUID != "" && fp.ClientID != "" {
-					if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, fp.ClientID, fp.UserAgent); err == nil && len(newBody) > 0 {
-						body = newBody
-					}
+			// 2. 重写metadata.user_id（即使 account_uuid 缺失也必须重写 device_id 与 session_id，
+			// 绝不将不同终端用户的真实 device_id / 异源 account_uuid 裸发给 Anthropic）
+			if !enableMPT && fp.ClientID != "" {
+				accountUUID := strings.TrimSpace(account.GetExtraString("account_uuid"))
+				if newBody, err := s.identityService.RewriteUserIDWithMasking(ctx, body, account, accountUUID, fp.ClientID, fp.UserAgent); err == nil && len(newBody) > 0 {
+					body = newBody
 				}
 			}
 		}
@@ -134,6 +140,10 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// Mimicry may override the cached User-Agent later, even without a fingerprint.
 	if billingUA := effectiveBillingUserAgent(mimicUserAgent, tokenType, mimicClaudeCode, fingerprint); billingUA != "" {
 		body = syncBillingHeaderVersion(body, billingUA)
+	}
+	// Align cc_entrypoint inside x-anthropic-billing-header with the account's locked x-app.
+	if fingerprint != nil && fingerprint.App != "" && account.IsAnthropicOAuthOrSetupToken() && IsClaudeFingerprintLocked(account) {
+		body = syncBillingHeaderEntrypoint(body, fingerprint.App)
 	}
 
 	// === 计算最终 anthropic-beta header（先于 body sanitize 与 CCH 签名）===
@@ -231,12 +241,34 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		setHeaderRaw(req.Header, "anthropic-beta", finalBetaHeader)
 	}
 
-	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
-	if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" {
-		if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
-			if parsed := ParseMetadataUserID(uid); parsed != nil {
+	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖；
+	// 真实新版 Claude Code CLI 会同时携带匹配的 X-Claude-Code-Session-Id 与 metadata.user_id.session_id，
+	// 以及 x-client-request-id 和流式 x-stainless-helper-method。
+	// 若请求体不含 metadata.user_id（如 max_tokens=1 探测请求），仍对客户端携带的
+	// X-Claude-Code-Session-Id 按与 RewriteUserID 相同的 accountID::sessionID 种子做确定性重写，
+	// 避免裸发客户端原始 session UUID。
+	if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
+		if parsed := ParseMetadataUserID(uid); parsed != nil && parsed.SessionID != "" {
+			if getHeaderRaw(req.Header, "X-Claude-Code-Session-Id") != "" ||
+				(tokenType == "oauth" && account.IsAnthropicOAuthOrSetupToken() && IsClaudeOAuthPersistentIdentityEnabled()) {
 				setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
 			}
+		}
+	} else if tokenType == "oauth" && account.IsAnthropicOAuthOrSetupToken() && !enableMPT {
+		if rawSessID := strings.TrimSpace(getHeaderRaw(req.Header, "X-Claude-Code-Session-Id")); rawSessID != "" {
+			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", generateUUIDFromSeed(fmt.Sprintf("%d::%s", account.ID, rawSessID)))
+		}
+	}
+	if tokenType == "oauth" && account.IsAnthropicOAuthOrSetupToken() && IsClaudeOAuthPersistentIdentityEnabled() {
+		if getHeaderRaw(req.Header, "x-client-request-id") == "" {
+			setHeaderRaw(req.Header, "x-client-request-id", uuid.NewString())
+		}
+		if reqStream {
+			if getHeaderRaw(req.Header, "x-stainless-helper-method") == "" {
+				setHeaderRaw(req.Header, "x-stainless-helper-method", "stream")
+			}
+		} else {
+			deleteHeaderAllForms(req.Header, "x-stainless-helper-method")
 		}
 	}
 
@@ -528,6 +560,11 @@ func applyClaudeOAuthHeaderDefaults(req *http.Request) {
 	}
 	if getHeaderRaw(req.Header, "Accept") == "" {
 		setHeaderRaw(req.Header, "Accept", "application/json")
+	}
+	// Normalize any incoming Accept-Language (e.g. zh-CN from IDE/custom clients) to "*",
+	// matching official Node.js undici fetch() wire format while eliminating locale/region leaks.
+	if getHeaderRaw(req.Header, "accept-language") != "" {
+		setHeaderRaw(req.Header, "accept-language", "*")
 	}
 	for key, value := range claude.DefaultHeaders() {
 		if value == "" {
@@ -1029,7 +1066,7 @@ func truncateForLog(b []byte, maxBytes int) string {
 // 在 path 后附加 beta=true 和可选的 proxy 查询参数
 func (s *GatewayService) buildCustomRelayURL(baseURL, path string, account *Account) string {
 	u := strings.TrimRight(baseURL, "/") + path + "?beta=true"
-	if account.ProxyID != nil && account.Proxy != nil {
+	if account != nil && !account.IsAnthropicOAuthOrSetupToken() && account.ProxyID != nil && account.Proxy != nil {
 		proxyURL := account.Proxy.URL()
 		if proxyURL != "" {
 			u += "&proxy=" + url.QueryEscape(proxyURL)

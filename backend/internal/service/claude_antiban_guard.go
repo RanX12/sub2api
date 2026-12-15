@@ -10,6 +10,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -29,13 +30,17 @@ import (
 // service, identity service, and usage fetcher). Default to false so upstream
 // behavior stays untouched unless explicitly enabled in config.
 var (
-	claudeOAuthStrictProxyFlag        atomic.Bool
-	claudeOAuthDisableCookieAuthFlag  atomic.Bool
-	claudeOAuthPersistentIdentityFlag atomic.Bool
-	claudeOAuthPassiveUsageOnlyFlag   atomic.Bool
-	claudeOAuthStrictOfficialFlag     atomic.Bool
-	claudeOAuthTLSDefaultFlag         atomic.Bool
-	claudeOAuthMaxAccountsPerProxyVal atomic.Int64
+	claudeOAuthStrictProxyFlag              atomic.Bool
+	claudeOAuthDisableCookieAuthFlag        atomic.Bool
+	claudeOAuthPersistentIdentityFlag       atomic.Bool
+	claudeOAuthPassiveUsageOnlyFlag         atomic.Bool
+	claudeOAuthStrictOfficialFlag           atomic.Bool
+	claudeOAuthTLSDefaultFlag               atomic.Bool
+	claudeOAuthBlockCrossAccountHistoryFlag atomic.Bool
+	claudeOAuthStrictLocalCacheGuardFlag    atomic.Bool
+	claudeOAuthDisableSideChannelProbesFlag atomic.Bool
+	claudeOAuthEnforceRuntimeLimitsFlag     atomic.Bool
+	claudeOAuthMaxAccountsPerProxyVal       atomic.Int64
 )
 
 // PublishClaudeAntiBanFlags publishes process-level Claude OAuth anti-ban flags from config.
@@ -49,6 +54,10 @@ func PublishClaudeAntiBanFlags(cfg *config.Config) {
 	claudeOAuthPassiveUsageOnlyFlag.Store(cfg.Gateway.ClaudeOAuthPassiveUsageOnly)
 	claudeOAuthStrictOfficialFlag.Store(cfg.Gateway.ClaudeOAuthStrictOfficialClient)
 	claudeOAuthTLSDefaultFlag.Store(cfg.Gateway.ClaudeOAuthTLSFingerprintEnabled)
+	claudeOAuthBlockCrossAccountHistoryFlag.Store(cfg.Gateway.ClaudeOAuthBlockCrossAccountHistory)
+	claudeOAuthStrictLocalCacheGuardFlag.Store(cfg.Gateway.ClaudeOAuthStrictLocalCacheGuard)
+	claudeOAuthDisableSideChannelProbesFlag.Store(cfg.Gateway.ClaudeOAuthDisableSideChannelProbes)
+	claudeOAuthEnforceRuntimeLimitsFlag.Store(cfg.Gateway.ClaudeOAuthEnforceRuntimeLimits)
 	claudeOAuthMaxAccountsPerProxyVal.Store(int64(cfg.Gateway.MaxClaudeOAuthAccountsPerProxy))
 }
 
@@ -100,8 +109,56 @@ func IsClaudeOAuthTLSDefaultEnabled() bool {
 	return claudeOAuthTLSDefaultFlag.Load()
 }
 
+func SetClaudeOAuthBlockCrossAccountHistoryEnabled(enabled bool) {
+	claudeOAuthBlockCrossAccountHistoryFlag.Store(enabled)
+}
+
+func IsClaudeOAuthBlockCrossAccountHistoryEnabled() bool {
+	return claudeOAuthBlockCrossAccountHistoryFlag.Load()
+}
+
+func SetClaudeOAuthStrictLocalCacheGuardEnabled(enabled bool) {
+	claudeOAuthStrictLocalCacheGuardFlag.Store(enabled)
+}
+
+func IsClaudeOAuthStrictLocalCacheGuardEnabled() bool {
+	return claudeOAuthStrictLocalCacheGuardFlag.Load()
+}
+
+func SetClaudeOAuthDisableSideChannelProbesEnabled(enabled bool) {
+	claudeOAuthDisableSideChannelProbesFlag.Store(enabled)
+}
+
+func IsClaudeOAuthDisableSideChannelProbesEnabled() bool {
+	return claudeOAuthDisableSideChannelProbesFlag.Load()
+}
+
+func SetClaudeOAuthEnforceRuntimeLimitsEnabled(enabled bool) {
+	claudeOAuthEnforceRuntimeLimitsFlag.Store(enabled)
+}
+
+func IsClaudeOAuthEnforceRuntimeLimitsEnabled() bool {
+	return claudeOAuthEnforceRuntimeLimitsFlag.Load()
+}
+
+// redactProxyURLForLog removes embedded proxy credentials (user:pass@) before writing logs.
+func redactProxyURLForLog(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "<invalid-proxy-url>"
+	}
+	if u.User != nil {
+		u.User = nil
+	}
+	return u.String()
+}
+
 // Persistent device identity keys stored in accounts.extra so device_id and
-// OS/Arch/Runtime survive Redis restarts/evictions and cannot drift across users.
+// OS/Arch/Runtime/App/UASuffix survive Redis restarts/evictions and cannot drift across users.
 const (
 	claudeFPExtraUserID         = "claude_user_id"
 	claudeFPExtraOS             = "claude_fp_os"
@@ -111,6 +168,8 @@ const (
 	claudeFPExtraSDKVersion     = "claude_fp_sdk_version"
 	claudeFPExtraLocked         = "claude_fp_locked"
 	claudeFPExtraUserAgent      = "claude_fp_user_agent"
+	claudeFPExtraApp            = "claude_fp_app"
+	claudeFPExtraUASuffix       = "claude_fp_ua_suffix"
 )
 
 type claudeDeviceProfilePreset struct {
@@ -119,17 +178,19 @@ type claudeDeviceProfilePreset struct {
 	Runtime        string
 	RuntimeVersion string
 	SDKVersion     string
+	App            string
+	UASuffix       string
 }
 
-// Realistic developer workstation profiles so multiple Claude OAuth accounts
-// do not present an identical Linux/arm64/v24.3.0 cluster fingerprint.
+// Realistic developer workstation profiles aligned with the built-in Node.js 24.x
+// OpenSSL 3.5 uTLS stack so X-Stainless-Runtime-Version never contradicts JA3/JA4.
 var claudeDeviceProfilePresets = []claudeDeviceProfilePreset{
-	{OS: "MacOS", Arch: "arm64", Runtime: "node", RuntimeVersion: "v22.14.0", SDKVersion: "0.94.0"},
-	{OS: "MacOS", Arch: "arm64", Runtime: "node", RuntimeVersion: "v24.3.0", SDKVersion: "0.94.0"},
-	{OS: "Linux", Arch: "x64", Runtime: "node", RuntimeVersion: "v22.14.0", SDKVersion: "0.94.0"},
-	{OS: "Linux", Arch: "x64", Runtime: "node", RuntimeVersion: "v24.3.0", SDKVersion: "0.94.0"},
-	{OS: "Windows", Arch: "x64", Runtime: "node", RuntimeVersion: "v22.14.0", SDKVersion: "0.94.0"},
-	{OS: "MacOS", Arch: "x64", Runtime: "node", RuntimeVersion: "v22.14.0", SDKVersion: "0.94.0"},
+	{OS: "MacOS", Arch: "arm64", Runtime: "node", RuntimeVersion: "v24.3.0", SDKVersion: "0.94.0", App: "cli", UASuffix: "(external, cli)"},
+	{OS: "MacOS", Arch: "arm64", Runtime: "node", RuntimeVersion: "v24.2.0", SDKVersion: "0.94.0", App: "cli", UASuffix: "(external, cli)"},
+	{OS: "Linux", Arch: "x64", Runtime: "node", RuntimeVersion: "v24.3.0", SDKVersion: "0.94.0", App: "cli", UASuffix: "(external, cli)"},
+	{OS: "Linux", Arch: "x64", Runtime: "node", RuntimeVersion: "v24.1.0", SDKVersion: "0.94.0", App: "cli", UASuffix: "(external, cli)"},
+	{OS: "Windows", Arch: "x64", Runtime: "node", RuntimeVersion: "v24.2.0", SDKVersion: "0.94.0", App: "cli", UASuffix: "(external, cli)"},
+	{OS: "MacOS", Arch: "x64", Runtime: "node", RuntimeVersion: "v24.1.0", SDKVersion: "0.94.0", App: "cli", UASuffix: "(external, cli)"},
 }
 
 var claudeHexDeviceIDRe = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
@@ -177,6 +238,8 @@ func EnsureClaudePersistentIdentityExtra(extra map[string]any, seed string) (map
 	setIfMissing(claudeFPExtraRuntime, preset.Runtime)
 	setIfMissing(claudeFPExtraRuntimeVersion, preset.RuntimeVersion)
 	setIfMissing(claudeFPExtraSDKVersion, preset.SDKVersion)
+	setIfMissing(claudeFPExtraApp, preset.App)
+	setIfMissing(claudeFPExtraUASuffix, preset.UASuffix)
 
 	if _, ok := out[claudeFPExtraLocked]; !ok {
 		out[claudeFPExtraLocked] = true
@@ -184,6 +247,34 @@ func EnsureClaudePersistentIdentityExtra(extra map[string]any, seed string) (map
 	}
 
 	return out, changed
+}
+
+// extractClaudeUASuffix returns the trailing parenthetical/client descriptor from a
+// claude-cli UA (e.g. "(external, cli)" from "claude-cli/2.1.321 (external, cli)").
+func extractClaudeUASuffix(ua string) string {
+	trimmed := strings.TrimSpace(ua)
+	idx := strings.IndexByte(trimmed, ' ')
+	if idx <= 0 {
+		return ""
+	}
+	return strings.TrimSpace(trimmed[idx+1:])
+}
+
+// upgradeClaudeUAVersionPreservingSuffix replaces only the semver in cachedUA with
+// incomingUA's semver while preserving the account's locked client suffix (e.g. "(external, cli)").
+func upgradeClaudeUAVersionPreservingSuffix(cachedUA, incomingUA, lockedSuffix string) string {
+	incomingVer := ExtractCLIVersion(incomingUA)
+	if incomingVer == "" {
+		return cachedUA
+	}
+	suffix := strings.TrimSpace(lockedSuffix)
+	if suffix == "" {
+		suffix = extractClaudeUASuffix(cachedUA)
+	}
+	if suffix == "" {
+		suffix = "(external, cli)"
+	}
+	return claudeCLIUserAgentProduct + "/" + incomingVer + " " + suffix
 }
 
 // ExtractPersistedClaudeFingerprint builds a Fingerprint from accounts.extra when
@@ -228,10 +319,23 @@ func ExtractPersistedClaudeFingerprint(account *Account) *Fingerprint {
 		StainlessArch:           df.StainlessArch,
 		StainlessRuntime:        df.StainlessRuntime,
 		StainlessRuntimeVersion: df.StainlessRuntimeVersion,
+		App:                     "cli",
+		UASuffix:                "(external, cli)",
 		UpdatedAt:               time.Now().Unix(),
+	}
+	if v := strings.TrimSpace(account.GetExtraString(claudeFPExtraApp)); v != "" {
+		fp.App = v
+	}
+	if v := strings.TrimSpace(account.GetExtraString(claudeFPExtraUASuffix)); v != "" {
+		fp.UASuffix = v
 	}
 	if v := strings.TrimSpace(account.GetExtraString(claudeFPExtraUserAgent)); v != "" && isAcceptableFingerprintUserAgent(v) {
 		fp.UserAgent, _ = floorClaudeCLIUserAgentVersion(v)
+		if sfx := extractClaudeUASuffix(fp.UserAgent); sfx != "" && strings.TrimSpace(account.GetExtraString(claudeFPExtraUASuffix)) == "" {
+			fp.UASuffix = sfx
+		}
+	} else if fp.UASuffix != "" {
+		fp.UserAgent = upgradeClaudeUAVersionPreservingSuffix(fp.UserAgent, fp.UserAgent, fp.UASuffix)
 	}
 	if v := strings.TrimSpace(account.GetExtraString(claudeFPExtraOS)); v != "" {
 		fp.StainlessOS = v
@@ -305,13 +409,26 @@ func isClaudeOAuthTLSEffectivelyEnabled(cfg *config.Config, account *Account) bo
 }
 
 // isClaudeOAuthBlockedByStrictProxy returns true when strict-proxy mode is active
-// and this Claude OAuth/SetupToken account lacks an active, non-expired proxy
-// (or uses an https:// proxy while uTLS is enabled, which silently drops uTLS).
+// and this Claude OAuth/SetupToken account lacks an active, non-expired proxy,
+// enables custom_base_url (which bypasses transport proxy & leaks credentials),
+// or uses an https:// proxy while uTLS is enabled (which silently drops uTLS).
 func isClaudeOAuthBlockedByStrictProxy(cfg *config.Config, account *Account, now time.Time) bool {
-	if !isClaudeOAuthStrictProxyEnabledForConfig(cfg) || account == nil {
+	if account == nil {
 		return false
 	}
 	if !isClaudeOAuthGuardedAccount(account.Platform, account.Type, account.IsCredentialShadow()) {
+		return false
+	}
+	// Unconditionally block custom_base_url for Claude OAuth/SetupToken accounts:
+	// custom relay mode bypasses transport proxy and leaks OAuth Bearer + proxy credentials in URL query.
+	if account.IsCustomBaseURLEnabled() {
+		return true
+	}
+	strict := isClaudeOAuthStrictProxyEnabledForConfig(cfg)
+	if !strict && cfg == nil {
+		strict = IsClaudeOAuthStrictProxyEnabled()
+	}
+	if !strict {
 		return false
 	}
 	if !hasActiveUnexpiredProxy(account, now) {
@@ -322,6 +439,70 @@ func isClaudeOAuthBlockedByStrictProxy(cfg *config.Config, account *Account, now
 	}
 	return false
 }
+
+// Effective runtime ceilings for Claude OAuth accounts when claude_oauth_enforce_runtime_limits
+// is enabled (so pre-existing accounts also inherit safe anti-ban bounds).
+func effectiveClaudeOAuthConcurrency(cfg *config.Config, account *Account) int {
+	if account == nil {
+		return 0
+	}
+	conc := account.Concurrency
+	if cfg != nil && cfg.Gateway.ClaudeOAuthEnforceRuntimeLimits &&
+		cfg.Gateway.ClaudeOAuthDefaultConcurrency > 0 &&
+		account.IsAnthropicOAuthOrSetupToken() {
+		if conc <= 0 || conc > cfg.Gateway.ClaudeOAuthDefaultConcurrency {
+			return cfg.Gateway.ClaudeOAuthDefaultConcurrency
+		}
+	}
+	return conc
+}
+
+func effectiveClaudeOAuthLoadFactor(cfg *config.Config, account *Account) int {
+	if account == nil {
+		return 0
+	}
+	lf := account.EffectiveLoadFactor()
+	if cfg != nil && cfg.Gateway.ClaudeOAuthEnforceRuntimeLimits &&
+		account.IsAnthropicOAuthOrSetupToken() {
+		effConc := effectiveClaudeOAuthConcurrency(cfg, account)
+		if effConc > 0 && (lf <= 0 || lf > effConc) {
+			return effConc
+		}
+	}
+	return lf
+}
+
+func effectiveClaudeOAuthMaxSessions(cfg *config.Config, account *Account) int {
+	if account == nil {
+		return 0
+	}
+	maxSess := account.GetMaxSessions()
+	if cfg != nil && cfg.Gateway.ClaudeOAuthEnforceRuntimeLimits &&
+		cfg.Gateway.ClaudeOAuthDefaultMaxSessions > 0 &&
+		account.IsAnthropicOAuthOrSetupToken() {
+		if maxSess <= 0 || maxSess > cfg.Gateway.ClaudeOAuthDefaultMaxSessions {
+			return cfg.Gateway.ClaudeOAuthDefaultMaxSessions
+		}
+	}
+	return maxSess
+}
+
+func effectiveClaudeOAuthBaseRPM(cfg *config.Config, account *Account) int {
+	if account == nil {
+		return 0
+	}
+	baseRPM := account.GetBaseRPM()
+	if cfg != nil && cfg.Gateway.ClaudeOAuthEnforceRuntimeLimits &&
+		cfg.Gateway.ClaudeOAuthDefaultBaseRPM > 0 &&
+		account.IsAnthropicOAuthOrSetupToken() {
+		if baseRPM <= 0 || baseRPM > cfg.Gateway.ClaudeOAuthDefaultBaseRPM {
+			return cfg.Gateway.ClaudeOAuthDefaultBaseRPM
+		}
+	}
+	return baseRPM
+}
+
+var claudeProxyPolicyBindMu sync.Mutex
 
 // applyClaudeOAuthSafeDefaultsForCreate injects conservative anti-ban defaults for
 // newly created Claude OAuth/SetupToken accounts unless explicitly overridden.
@@ -388,15 +569,31 @@ func (s *adminServiceImpl) validateClaudeOAuthProxyPolicy(
 	proxyID *int64,
 	tlsEnabled bool,
 ) error {
-	if s == nil || s.cfg == nil {
+	if s == nil {
+		return nil
+	}
+	return validateClaudeOAuthProxyPolicyWithRepo(ctx, s.cfg, s.proxyRepo, platform, accountType, isShadow, excludeAccountID, proxyID, tlsEnabled)
+}
+
+func validateClaudeOAuthProxyPolicyWithRepo(
+	ctx context.Context,
+	cfg *config.Config,
+	proxyRepo ProxyRepository,
+	platform, accountType string,
+	isShadow bool,
+	excludeAccountID int64,
+	proxyID *int64,
+	tlsEnabled bool,
+) error {
+	if cfg == nil {
 		return nil
 	}
 	if !isClaudeOAuthGuardedAccount(platform, accountType, isShadow) {
 		return nil
 	}
 
-	strictProxy := s.cfg.Gateway.ClaudeOAuthStrictProxy
-	maxPerProxy := s.cfg.Gateway.MaxClaudeOAuthAccountsPerProxy
+	strictProxy := cfg.Gateway.ClaudeOAuthStrictProxy
+	maxPerProxy := cfg.Gateway.MaxClaudeOAuthAccountsPerProxy
 	if !strictProxy && maxPerProxy <= 0 {
 		return nil
 	}
@@ -411,11 +608,11 @@ func (s *adminServiceImpl) validateClaudeOAuthProxyPolicy(
 		return nil
 	}
 
-	if s.proxyRepo == nil {
+	if proxyRepo == nil {
 		return nil
 	}
 
-	proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
+	proxy, err := proxyRepo.GetByID(ctx, *proxyID)
 	if err != nil || proxy == nil {
 		return infraerrors.BadRequest(
 			"CLAUDE_OAUTH_PROXY_NOT_FOUND",
@@ -428,7 +625,7 @@ func (s *adminServiceImpl) validateClaudeOAuthProxyPolicy(
 			fmt.Sprintf("selected proxy %q is inactive or expired and cannot be assigned to a Claude OAuth account", proxy.Name),
 		)
 	}
-	if strictProxy && (tlsEnabled || s.cfg.Gateway.ClaudeOAuthTLSFingerprintEnabled) && isHTTPSProxyProtocol(proxy.Protocol) {
+	if strictProxy && (tlsEnabled || cfg.Gateway.ClaudeOAuthTLSFingerprintEnabled) && isHTTPSProxyProtocol(proxy.Protocol) {
 		return infraerrors.BadRequest(
 			"CLAUDE_OAUTH_HTTPS_PROXY_UNSUPPORTED_FOR_UTLS",
 			fmt.Sprintf("proxy %q uses https:// protocol which bypasses uTLS fingerprinting; use http:// or socks5:// / socks5h:// residential proxy instead", proxy.Name),
@@ -436,20 +633,53 @@ func (s *adminServiceImpl) validateClaudeOAuthProxyPolicy(
 	}
 
 	if maxPerProxy > 0 {
-		summaries, err := s.proxyRepo.ListAccountSummariesByProxyID(ctx, *proxyID)
+		summaries, err := proxyRepo.ListAccountSummariesByProxyID(ctx, *proxyID)
 		if err != nil {
 			return err
 		}
 		boundCount := 0
 		var conflictNames []string
+		seenAccountIDs := make(map[int64]struct{}, len(summaries))
 		for _, acc := range summaries {
 			if excludeAccountID > 0 && acc.ID == excludeAccountID {
 				continue
 			}
 			if isClaudeOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+				seenAccountIDs[acc.ID] = struct{}{}
 				boundCount++
 				if len(conflictNames) < 3 {
 					conflictNames = append(conflictNames, acc.Name)
+				}
+			}
+		}
+		// Also detect duplicate proxy records sharing the exact same exit endpoint
+		// (protocol + host + port + username) so multiple proxy rows pointing to the
+		// same static residential IP cannot bypass the 1-account-per-IP cap.
+		if allProxies, listErr := proxyRepo.ListActive(ctx); listErr == nil {
+			targetEndpoint := normalizedProxyExitKey(proxy)
+			for i := range allProxies {
+				other := &allProxies[i]
+				if other.ID == proxy.ID || normalizedProxyExitKey(other) != targetEndpoint {
+					continue
+				}
+				otherSummaries, sumErr := proxyRepo.ListAccountSummariesByProxyID(ctx, other.ID)
+				if sumErr != nil {
+					continue
+				}
+				for _, acc := range otherSummaries {
+					if excludeAccountID > 0 && acc.ID == excludeAccountID {
+						continue
+					}
+					if _, dup := seenAccountIDs[acc.ID]; dup {
+						continue
+					}
+					if isClaudeOAuthGuardedAccount(acc.Platform, acc.Type, false) {
+						seenAccountIDs[acc.ID] = struct{}{}
+						boundCount++
+						if len(conflictNames) < 3 {
+							conflictNames = append(conflictNames, fmt.Sprintf("%s@%s", acc.Name, other.Name))
+						}
+					}
 				}
 			}
 		}
@@ -464,6 +694,36 @@ func (s *adminServiceImpl) validateClaudeOAuthProxyPolicy(
 		}
 	}
 
+	return nil
+}
+
+func normalizedProxyExitKey(p *Proxy) string {
+	if p == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s://%s@%s:%d",
+		strings.ToLower(strings.TrimSpace(p.Protocol)),
+		strings.TrimSpace(p.Username),
+		strings.ToLower(strings.TrimSpace(p.Host)),
+		p.Port,
+	)
+}
+
+func validateClaudeOAuthCustomBaseURLForbidden(_ *config.Config, platform, accountType string, extra map[string]any) error {
+	if !isClaudeOAuthGuardedAccount(platform, accountType, false) {
+		return nil
+	}
+	if extra == nil {
+		return nil
+	}
+	if raw, ok := extra["custom_base_url_enabled"]; ok {
+		if enabled, ok := raw.(bool); ok && enabled {
+			return infraerrors.BadRequest(
+				"CLAUDE_OAUTH_CUSTOM_BASE_URL_FORBIDDEN",
+				"custom_base_url is forbidden for Claude OAuth accounts (it bypasses transport proxy and exposes OAuth bearer + proxy credentials)",
+			)
+		}
+	}
 	return nil
 }
 
@@ -489,6 +749,180 @@ func (s *adminServiceImpl) validateProxyDirectFallbackForClaude(ctx context.Cont
 		}
 	}
 	return nil
+}
+
+// --- Claude Human-Like Request Pacing & Session Cadence Shaping ---
+
+type claudeHumanAccountPacingState struct {
+	lastUserMsgAt   time.Time
+	lastAnyDispatch time.Time
+	newSessions     map[string]time.Time // sessionID -> firstSeenAt within sliding 1h window
+}
+
+type claudeHumanPacer struct {
+	mu      sync.Mutex
+	states  map[int64]*claudeHumanAccountPacingState
+	nowFunc func() time.Time
+}
+
+var defaultClaudeHumanPacer = &claudeHumanPacer{
+	states:  make(map[int64]*claudeHumanAccountPacingState),
+	nowFunc: time.Now,
+}
+
+// triangularRandomMs returns a bell-like non-uniform random delay in [minMs, maxMs]
+// (average of two uniform samples), which looks much more human than flat uniform noise.
+func triangularRandomMs(minMs, maxMs int) int {
+	if maxMs <= 0 {
+		return 0
+	}
+	if minMs < 0 {
+		minMs = 0
+	}
+	if minMs >= maxMs {
+		return minMs
+	}
+	span := maxMs - minMs
+	a := rand.IntN(span + 1)
+	b := rand.IntN(span + 1)
+	return minMs + (a+b)/2
+}
+
+// CanAcceptNewSession checks whether a Claude OAuth account has hourly new-session
+// headroom for a brand-new session_id (existing sessions always pass).
+func (p *claudeHumanPacer) CanAcceptNewSession(cfg *config.Config, account *Account, sessionID string) bool {
+	if p == nil || cfg == nil || account == nil || !account.IsAnthropicOAuthOrSetupToken() {
+		return true
+	}
+	hp := cfg.Gateway.ClaudeOAuthHumanPacing
+	if !hp.Enabled || hp.MaxNewSessionsPerHour <= 0 {
+		return true
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return true
+	}
+	now := p.nowFunc()
+	cutoff := now.Add(-time.Hour)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st, ok := p.states[account.ID]
+	if !ok || st.newSessions == nil {
+		return true
+	}
+	for sid, ts := range st.newSessions {
+		if ts.Before(cutoff) {
+			delete(st.newSessions, sid)
+		}
+	}
+	if _, exists := st.newSessions[sessionID]; exists {
+		return true
+	}
+	return len(st.newSessions) < hp.MaxNewSessionsPerHour
+}
+
+// RecordSessionSeen registers a session_id against the account's 1h sliding window.
+func (p *claudeHumanPacer) RecordSessionSeen(cfg *config.Config, account *Account, sessionID string) {
+	if p == nil || cfg == nil || account == nil || !account.IsAnthropicOAuthOrSetupToken() {
+		return
+	}
+	if !cfg.Gateway.ClaudeOAuthHumanPacing.Enabled {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	now := p.nowFunc()
+	cutoff := now.Add(-time.Hour)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st, ok := p.states[account.ID]
+	if !ok {
+		st = &claudeHumanAccountPacingState{newSessions: make(map[string]time.Time)}
+		p.states[account.ID] = st
+	}
+	if st.newSessions == nil {
+		st.newSessions = make(map[string]time.Time)
+	}
+	for sid, ts := range st.newSessions {
+		if ts.Before(cutoff) {
+			delete(st.newSessions, sid)
+		}
+	}
+	if _, exists := st.newSessions[sessionID]; !exists {
+		st.newSessions[sessionID] = now
+	}
+}
+
+// PaceBeforeDispatch enforces human-like request cadence for Claude OAuth traffic:
+//   - Real user turns: minimum spacing since last user turn + triangular human jitter.
+//   - Automated tool_result / agent turns: lighter realistic local-tool execution jitter.
+//   - Falls back to legacy ClaudeOAuthRequestJitterMaxMs if human pacing is disabled.
+func (p *claudeHumanPacer) PaceBeforeDispatch(ctx context.Context, cfg *config.Config, account *Account, isRealUserTurn bool, isProbe bool) error {
+	if cfg == nil || account == nil || !account.IsAnthropicOAuthOrSetupToken() {
+		return nil
+	}
+	hp := cfg.Gateway.ClaudeOAuthHumanPacing
+	if !hp.Enabled {
+		return applyClaudeOAuthRequestJitter(ctx, cfg, account)
+	}
+	if isProbe {
+		return nil
+	}
+
+	var waitDuration time.Duration
+	now := p.nowFunc()
+
+	p.mu.Lock()
+	st, ok := p.states[account.ID]
+	if !ok {
+		st = &claudeHumanAccountPacingState{newSessions: make(map[string]time.Time)}
+		p.states[account.ID] = st
+	}
+	if isRealUserTurn {
+		jitterMs := triangularRandomMs(hp.UserTurnJitterMinMs, hp.UserTurnJitterMaxMs)
+		target := now.Add(time.Duration(jitterMs) * time.Millisecond)
+		if hp.MinUserMessageIntervalMs > 0 && !st.lastUserMsgAt.IsZero() {
+			minNext := st.lastUserMsgAt.Add(time.Duration(hp.MinUserMessageIntervalMs) * time.Millisecond)
+			if minNext.After(target) {
+				// Add slight extra randomness on top of the floor so intervals aren't clockwork-exact.
+				extra := triangularRandomMs(30, 180)
+				target = minNext.Add(time.Duration(extra) * time.Millisecond)
+			}
+		}
+		waitDuration = target.Sub(now)
+		st.lastUserMsgAt = target
+		st.lastAnyDispatch = target
+	} else {
+		jitterMs := triangularRandomMs(hp.ToolTurnJitterMinMs, hp.ToolTurnJitterMaxMs)
+		target := now.Add(time.Duration(jitterMs) * time.Millisecond)
+		// Avoid two requests on the same account firing within the exact same millisecond.
+		if !st.lastAnyDispatch.IsZero() && target.Sub(st.lastAnyDispatch) < 50*time.Millisecond {
+			target = st.lastAnyDispatch.Add(time.Duration(50+rand.IntN(60)) * time.Millisecond)
+		}
+		waitDuration = target.Sub(now)
+		st.lastAnyDispatch = target
+	}
+	p.mu.Unlock()
+
+	if waitDuration <= 0 {
+		return nil
+	}
+	// Cap maximum pacing wait so stalled bursts cannot hold client connections excessively.
+	if waitDuration > 8*time.Second {
+		waitDuration = 8 * time.Second
+	}
+	timer := time.NewTimer(waitDuration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // applyClaudeOAuthRequestJitter inserts a small randomized pacing delay (0..maxMs)
@@ -586,9 +1020,88 @@ const (
 	claudeRiskSignalForbidden         claudeRiskSignal = "forbidden"
 	claudeRiskSignalImplicitRateLimit claudeRiskSignal = "implicit_rate_limit"
 	claudeRiskSignalWAFChallenge      claudeRiskSignal = "waf_challenge"
+	claudeRiskSignalTokenConflict     claudeRiskSignal = "token_conflict"
 )
 
 const claudeRiskHealthyResetStreak = 8
+
+var (
+	claudeRiskStageRe = regexp.MustCompile(`\bstage=(\d+)\b`)
+
+	// Process-level fast-path runtime block registry for Claude accounts.
+	// Unlike OpenAIGatewayService.BlockAccountScheduling (which ignores Anthropic),
+	// this registry immediately blocks scheduling & forwarding on the local node
+	// even if DB persistence fails or scheduler_outbox propagation lags.
+	claudeRuntimeBlockMu    sync.RWMutex
+	claudeRuntimeBlockUntil = make(map[int64]time.Time)
+)
+
+// BlockClaudeAccountRuntime immediately blocks scheduling/forwarding for a Claude account locally.
+func BlockClaudeAccountRuntime(accountID int64, until time.Time) {
+	if accountID <= 0 || until.IsZero() {
+		return
+	}
+	claudeRuntimeBlockMu.Lock()
+	if existing, ok := claudeRuntimeBlockUntil[accountID]; !ok || until.After(existing) {
+		claudeRuntimeBlockUntil[accountID] = until
+	}
+	claudeRuntimeBlockMu.Unlock()
+}
+
+// ClearClaudeAccountRuntimeBlock removes a local fast-path block for a Claude account.
+func ClearClaudeAccountRuntimeBlock(accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	claudeRuntimeBlockMu.Lock()
+	delete(claudeRuntimeBlockUntil, accountID)
+	claudeRuntimeBlockMu.Unlock()
+}
+
+// IsClaudeAccountRuntimeBlocked reports whether a Claude account is currently fast-path blocked locally.
+func IsClaudeAccountRuntimeBlocked(accountID int64, now time.Time) bool {
+	if accountID <= 0 {
+		return false
+	}
+	claudeRuntimeBlockMu.RLock()
+	until, ok := claudeRuntimeBlockUntil[accountID]
+	claudeRuntimeBlockMu.RUnlock()
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		claudeRuntimeBlockMu.Lock()
+		if cur, exists := claudeRuntimeBlockUntil[accountID]; exists && !now.Before(cur) {
+			delete(claudeRuntimeBlockUntil, accountID)
+		}
+		claudeRuntimeBlockMu.Unlock()
+		return false
+	}
+	return true
+}
+
+// IsRiskGuardCooldownReason reports whether a temp-unschedulable reason was placed by
+// ClaudeRiskGuard or OpenAIDegradationGuard and must not be auto-cleared by routine tests/refreshes.
+func IsRiskGuardCooldownReason(reason string) bool {
+	trimmed := strings.TrimSpace(reason)
+	return strings.HasPrefix(trimmed, "claude_risk_guard:") ||
+		strings.HasPrefix(trimmed, "openai_degradation_guard:")
+}
+
+func parseClaudeRiskStageFromReason(reason string) int {
+	if !strings.HasPrefix(strings.TrimSpace(reason), "claude_risk_guard:") {
+		return 0
+	}
+	m := claudeRiskStageRe.FindStringSubmatch(reason)
+	if len(m) < 2 {
+		return 0
+	}
+	stage, err := strconv.Atoi(m[1])
+	if err != nil || stage <= 0 {
+		return 0
+	}
+	return stage
+}
 
 type claudeRiskAccountState struct {
 	events        map[claudeRiskSignal][]time.Time
@@ -602,12 +1115,13 @@ type claudeRiskAccountState struct {
 // and applies graduated temporary cooling (e.g. 2h -> 12h -> 48h) before Anthropic
 // escalates anomalies to a permanent account ban.
 type ClaudeRiskGuard struct {
-	mu             sync.Mutex
-	cfg            *config.Config
-	accountRepo    AccountRepository
-	runtimeBlocker AccountRuntimeBlocker
-	states         map[int64]*claudeRiskAccountState
-	nowFunc        func() time.Time
+	mu               sync.Mutex
+	cfg              *config.Config
+	accountRepo      AccountRepository
+	runtimeBlocker   AccountRuntimeBlocker
+	tempUnschedCache TempUnschedCache
+	states           map[int64]*claudeRiskAccountState
+	nowFunc          func() time.Time
 }
 
 func NewClaudeRiskGuard(cfg *config.Config, accountRepo AccountRepository, runtimeBlocker AccountRuntimeBlocker) *ClaudeRiskGuard {
@@ -618,6 +1132,15 @@ func NewClaudeRiskGuard(cfg *config.Config, accountRepo AccountRepository, runti
 		states:         make(map[int64]*claudeRiskAccountState),
 		nowFunc:        time.Now,
 	}
+}
+
+func (g *ClaudeRiskGuard) SetTempUnschedCache(cache TempUnschedCache) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.tempUnschedCache = cache
+	g.mu.Unlock()
 }
 
 func (g *ClaudeRiskGuard) isEnabled() bool {
@@ -646,6 +1169,11 @@ func (g *ClaudeRiskGuard) thresholdFor(signal claudeRiskSignal) int {
 		return rc.ImplicitRateLimitThreshold
 	case claudeRiskSignalWAFChallenge:
 		return rc.WAFChallengeThreshold
+	case claudeRiskSignalTokenConflict:
+		if rc.TokenConflictThreshold > 0 {
+			return rc.TokenConflictThreshold
+		}
+		return 1
 	default:
 		return 0
 	}
@@ -703,6 +1231,15 @@ func (g *ClaudeRiskGuard) RecordSignal(ctx context.Context, account *Account, si
 		state = &claudeRiskAccountState{
 			events: make(map[claudeRiskSignal][]time.Time),
 		}
+		// Restore prior escalation stage from persisted DB reason across restarts so
+		// process restarts cannot reset the 2h -> 12h -> 48h cooling ladder.
+		if persistedStage := parseClaudeRiskStageFromReason(account.TempUnschedulableReason); persistedStage > 0 {
+			state.coolingStage = persistedStage
+			if account.TempUnschedulableUntil != nil {
+				state.cooldownUntil = *account.TempUnschedulableUntil
+				state.lastCooledAt = *account.TempUnschedulableUntil
+			}
+		}
 		g.states[account.ID] = state
 	}
 	// Reset escalation stage if clean for >= 72h.
@@ -738,6 +1275,7 @@ func (g *ClaudeRiskGuard) RecordSignal(ctx context.Context, account *Account, si
 	state.cooldownUntil = until
 	state.healthyStreak = 0
 	state.events[signal] = nil
+	tempCache := g.tempUnschedCache
 	g.mu.Unlock()
 
 	reason := fmt.Sprintf(
@@ -745,15 +1283,25 @@ func (g *ClaudeRiskGuard) RecordSignal(ctx context.Context, account *Account, si
 		signal, count, threshold, int(window.Minutes()), stageIdx+1, cooldownMinutes, strings.TrimSpace(detail),
 	)
 
+	// 1. Immediate in-process fast-path block (works for Anthropic immediately even if DB lags or fails).
+	BlockClaudeAccountRuntime(account.ID, until)
 	if g.runtimeBlocker != nil {
 		g.runtimeBlocker.BlockAccountScheduling(account, until, "claude_risk_guard_"+string(signal))
 	}
+	// 2. Persist to DB + Redis tempUnschedCache using detached context so client disconnects cannot abort.
+	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	if g.accountRepo != nil {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
 		if err := g.accountRepo.SetTempUnschedulable(bgCtx, account.ID, until, reason); err != nil {
 			logger.LegacyPrintf("service.claude_risk", "account=%d failed to persist risk cooldown: %v", account.ID, err)
 		}
+	}
+	if tempCache != nil {
+		_ = tempCache.SetTempUnsched(bgCtx, account.ID, &TempUnschedState{
+			UntilUnix:       until.Unix(),
+			TriggeredAtUnix: now.Unix(),
+			ErrorMessage:    reason,
+		})
 	}
 
 	logger.LegacyPrintf("service.claude_risk",
@@ -1055,6 +1603,7 @@ func buildClaudeAccountTestPayload(account *Account, fp *Fingerprint, modelID st
 				},
 			},
 		},
+		"tools":      []any{},
 		"max_tokens": 1024,
 		"stream":     true,
 		"metadata": map[string]string{

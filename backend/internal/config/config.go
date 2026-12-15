@@ -1189,6 +1189,16 @@ type GatewayConfig struct {
 	ClaudeOAuthLocalCountTokens bool `mapstructure:"claude_oauth_local_count_tokens"`
 	// ClaudeOAuthPersistentIdentity: 将 Claude 账号的 device_id 与异构 OS/Arch/Runtime 画像持久化到 PostgreSQL 并锁死，防止 Redis 淘汰突变或多人请求漂移。
 	ClaudeOAuthPersistentIdentity bool `mapstructure:"claude_oauth_persistent_identity"`
+	// ClaudeOAuthBlockCrossAccountHistory: 拦截携带其他账号会话/thinking签名/tool_use历史或未归属多轮历史的请求，防止跨号重放与本地旧会话混入触发封号。
+	ClaudeOAuthBlockCrossAccountHistory bool `mapstructure:"claude_oauth_block_cross_account_history"`
+	// ClaudeOAuthStrictLocalCacheGuard: 严格校验本地缓存残留（异源 account_uuid、header/body session_id 不一致、未归属多轮历史、禁用 400 thinking 静默剥离重试、检测有效期内异常 401 刷新冲突）。
+	ClaudeOAuthStrictLocalCacheGuard bool `mapstructure:"claude_oauth_strict_local_cache_guard"`
+	// ClaudeOAuthDisableSideChannelProbes: 禁用对 Claude OAuth 账号的高危管理端旁路探测（额度重置接口、上游 /v1/models 列表同步）。
+	ClaudeOAuthDisableSideChannelProbes bool `mapstructure:"claude_oauth_disable_side_channel_probes"`
+	// ClaudeOAuthEnforceRuntimeLimits: 将 claude_oauth_default_concurrency / max_sessions / base_rpm 作为运行时硬上限应用到所有（含存量）Claude OAuth 账号。
+	ClaudeOAuthEnforceRuntimeLimits bool `mapstructure:"claude_oauth_enforce_runtime_limits"`
+	// ClaudeOAuthHumanPacing: Claude OAuth 拟人化请求节拍模拟（最小人类对话间隔、非均匀思考抖动、工具回合轻量抖动、单号每小时新会话上限）。
+	ClaudeOAuthHumanPacing GatewayClaudeHumanPacingConfig `mapstructure:"claude_oauth_human_pacing"`
 	// ClaudeRiskGuard: Claude OAuth 被动风控信号分型检测与阶梯冷冻配置。
 	ClaudeRiskGuard GatewayClaudeRiskGuardConfig `mapstructure:"claude_risk_guard"`
 
@@ -1391,7 +1401,20 @@ type GatewayClaudeRiskGuardConfig struct {
 	ForbiddenThreshold         int   `mapstructure:"forbidden_threshold"`
 	ImplicitRateLimitThreshold int   `mapstructure:"implicit_rate_limit_threshold"`
 	WAFChallengeThreshold      int   `mapstructure:"waf_challenge_threshold"`
+	TokenConflictThreshold     int   `mapstructure:"token_conflict_threshold"`
 	CooldownStepsMinutes       []int `mapstructure:"cooldown_steps_minutes"`
+}
+
+// GatewayClaudeHumanPacingConfig controls human-like request pacing and session
+// cadence shaping on Claude OAuth accounts to avoid robotic burst patterns.
+type GatewayClaudeHumanPacingConfig struct {
+	Enabled                  bool `mapstructure:"enabled"`
+	MinUserMessageIntervalMs int  `mapstructure:"min_user_message_interval_ms"`
+	UserTurnJitterMinMs      int  `mapstructure:"user_turn_jitter_min_ms"`
+	UserTurnJitterMaxMs      int  `mapstructure:"user_turn_jitter_max_ms"`
+	ToolTurnJitterMinMs      int  `mapstructure:"tool_turn_jitter_min_ms"`
+	ToolTurnJitterMaxMs      int  `mapstructure:"tool_turn_jitter_max_ms"`
+	MaxNewSessionsPerHour    int  `mapstructure:"max_new_sessions_per_hour"`
 }
 
 // UserMessageQueueConfig 用户消息串行队列配置
@@ -2744,12 +2767,24 @@ func setDefaults() {
 	viper.SetDefault("gateway.claude_oauth_passive_usage_only", false)
 	viper.SetDefault("gateway.claude_oauth_local_count_tokens", false)
 	viper.SetDefault("gateway.claude_oauth_persistent_identity", false)
+	viper.SetDefault("gateway.claude_oauth_block_cross_account_history", false)
+	viper.SetDefault("gateway.claude_oauth_strict_local_cache_guard", false)
+	viper.SetDefault("gateway.claude_oauth_disable_side_channel_probes", false)
+	viper.SetDefault("gateway.claude_oauth_enforce_runtime_limits", false)
+	viper.SetDefault("gateway.claude_oauth_human_pacing.enabled", false)
+	viper.SetDefault("gateway.claude_oauth_human_pacing.min_user_message_interval_ms", 1200)
+	viper.SetDefault("gateway.claude_oauth_human_pacing.user_turn_jitter_min_ms", 150)
+	viper.SetDefault("gateway.claude_oauth_human_pacing.user_turn_jitter_max_ms", 650)
+	viper.SetDefault("gateway.claude_oauth_human_pacing.tool_turn_jitter_min_ms", 80)
+	viper.SetDefault("gateway.claude_oauth_human_pacing.tool_turn_jitter_max_ms", 350)
+	viper.SetDefault("gateway.claude_oauth_human_pacing.max_new_sessions_per_hour", 6)
 	viper.SetDefault("gateway.claude_risk_guard.enabled", false)
 	viper.SetDefault("gateway.claude_risk_guard.window_minutes", 60)
 	viper.SetDefault("gateway.claude_risk_guard.third_party_warning_threshold", 1)
 	viper.SetDefault("gateway.claude_risk_guard.forbidden_threshold", 1)
 	viper.SetDefault("gateway.claude_risk_guard.implicit_rate_limit_threshold", 2)
 	viper.SetDefault("gateway.claude_risk_guard.waf_challenge_threshold", 2)
+	viper.SetDefault("gateway.claude_risk_guard.token_conflict_threshold", 1)
 	viper.SetDefault("gateway.claude_risk_guard.cooldown_steps_minutes", []int{120, 720, 2880})
 	// Grok free-tier local soft gate (scheduler-only; admin QueryQuota does not use this).
 	// Enabled by default because free detection requires an explicit free tier marker.
@@ -3922,8 +3957,20 @@ func (c *Config) Validate() error {
 		c.Gateway.ClaudeRiskGuard.ThirdPartyWarningThreshold < 0 ||
 		c.Gateway.ClaudeRiskGuard.ForbiddenThreshold < 0 ||
 		c.Gateway.ClaudeRiskGuard.ImplicitRateLimitThreshold < 0 ||
-		c.Gateway.ClaudeRiskGuard.WAFChallengeThreshold < 0 {
+		c.Gateway.ClaudeRiskGuard.WAFChallengeThreshold < 0 ||
+		c.Gateway.ClaudeRiskGuard.TokenConflictThreshold < 0 {
 		return fmt.Errorf("gateway.claude_risk_guard thresholds and window_minutes must be non-negative")
+	}
+	hp := c.Gateway.ClaudeOAuthHumanPacing
+	if hp.MinUserMessageIntervalMs < 0 || hp.UserTurnJitterMinMs < 0 || hp.UserTurnJitterMaxMs < 0 ||
+		hp.ToolTurnJitterMinMs < 0 || hp.ToolTurnJitterMaxMs < 0 || hp.MaxNewSessionsPerHour < 0 {
+		return fmt.Errorf("gateway.claude_oauth_human_pacing settings must be non-negative")
+	}
+	if hp.UserTurnJitterMaxMs > 0 && hp.UserTurnJitterMinMs > hp.UserTurnJitterMaxMs {
+		return fmt.Errorf("gateway.claude_oauth_human_pacing.user_turn_jitter_min_ms must be <= user_turn_jitter_max_ms")
+	}
+	if hp.ToolTurnJitterMaxMs > 0 && hp.ToolTurnJitterMinMs > hp.ToolTurnJitterMaxMs {
+		return fmt.Errorf("gateway.claude_oauth_human_pacing.tool_turn_jitter_min_ms must be <= tool_turn_jitter_max_ms")
 	}
 	for _, step := range c.Gateway.ClaudeRiskGuard.CooldownStepsMinutes {
 		if step <= 0 {

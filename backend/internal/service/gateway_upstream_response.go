@@ -676,6 +676,7 @@ type streamingResult struct {
 	usage            *ClaudeUsage
 	firstTokenMs     *int
 	clientDisconnect bool // 客户端是否在流式传输过程中断开
+	artifacts        *ClaudeResponseArtifacts
 }
 
 // hasObservedTokens 报告流式过程中是否已观测到任何上游计量的 token。
@@ -754,6 +755,10 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
+	}
+	var artifactCollector *ClaudeStreamArtifactCollector
+	if account != nil && account.IsAnthropicOAuthOrSetupToken() {
+		artifactCollector = NewClaudeStreamArtifactCollector()
 	}
 	// 更新5h窗口状态
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
@@ -947,7 +952,11 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		dataLineBytes := []byte(dataLine)
-		if !sseEventNeedsJSONParse(eventName, dataLineBytes, useNoopDeltaKeepalive, needModelReplace) {
+		// When Claude artifact collection is active, parse events carrying thinking signatures,
+		// redacted_thinking, tool_use, container, file_id, or assistant text so the fast path
+		// never misses ownership artifacts.
+		needArtifactParse := artifactCollector != nil && sseEventMayCarryClaudeArtifact(eventName, dataLineBytes)
+		if !needArtifactParse && !sseEventNeedsJSONParse(eventName, dataLineBytes, useNoopDeltaKeepalive, needModelReplace) {
 			// Fast path: the event is forwarded verbatim. Skip the map decode and
 			// only do the cheap observations that still need the raw payload.
 			if bytes.Contains(dataLineBytes, sseModelFieldBytes) {
@@ -979,6 +988,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		eventType, _ := event["type"].(string)
 		observer.ObserveAnthropic([]byte(dataLine))
+		if artifactCollector != nil {
+			artifactCollector.ObserveEvent(event)
+		}
 		if eventName == "" {
 			eventName = eventType
 		}
@@ -1163,22 +1175,22 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				// 上游完成，返回结果
 				flushCarry()
 				if !sawTerminalEvent {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected, artifacts: artifactCollector.Artifacts()}, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
-				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected, artifacts: artifactCollector.Artifacts()}, nil
 			}
 			if ev.err != nil {
 				if sawTerminalEvent {
 					flushCarry()
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected, artifacts: artifactCollector.Artifacts()}, nil
 				}
 				// 检测 context 取消（客户端断开会导致 context 取消，进而影响上游读取）
 				if errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded) {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete: %w", ev.err)
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true, artifacts: artifactCollector.Artifacts()}, fmt.Errorf("stream usage incomplete: %w", ev.err)
 				}
 				// 客户端已通过写入失败检测到断开，上游也出错了，返回已收集的 usage
 				if clientDisconnected {
-					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, fmt.Errorf("stream usage incomplete after disconnect: %w", ev.err)
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true, artifacts: artifactCollector.Artifacts()}, fmt.Errorf("stream usage incomplete after disconnect: %w", ev.err)
 				}
 				// 客户端未断开，正常的错误处理
 				if errors.Is(ev.err, bufio.ErrTooLong) {
@@ -1225,8 +1237,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				clear(pendingEventLines)
 				pendingEventLines = pendingEventLines[:0]
 				if err != nil {
-					if clientDisconnected {
-						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
+					var sseErr *sseStreamErrorEventError
+					if clientDisconnected && !errors.As(err, &sseErr) {
+						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true, artifacts: artifactCollector.Artifacts()}, nil
 					}
 					flushCarry()
 					return nil, err
@@ -1589,6 +1602,8 @@ func (s *GatewayService) resolveCacheTTLUsageOverrideTarget(ctx context.Context,
 	return "", false
 }
 
+const claudeResponseArtifactsCtxKey = "claude_response_artifacts"
+
 func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, originalModel, mappedModel string) (*ClaudeUsage, error) {
 	// 更新5h窗口状态
 	s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
@@ -1596,6 +1611,9 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
 		return nil, err
+	}
+	if account != nil && account.IsAnthropicOAuthOrSetupToken() && c != nil {
+		c.Set(claudeResponseArtifactsCtxKey, ExtractResponseArtifacts(body))
 	}
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {

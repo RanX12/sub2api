@@ -203,7 +203,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				return nil, err
 			}
 
-			result, err := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
+			result, err := s.tryAcquireAccountSlot(ctx, account.ID, effectiveClaudeOAuthConcurrency(s.cfg, account))
 			if err == nil && result.Acquired {
 				// 获取槽位后检查会话限制（使用 sessionHash 作为会话标识符）
 				if !s.checkAndRegisterSession(ctx, account, sessionHash) {
@@ -225,7 +225,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				if waitingCount < cfg.StickySessionMaxWaiting {
 					return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
 						AccountID:      account.ID,
-						MaxConcurrency: account.Concurrency,
+						MaxConcurrency: effectiveClaudeOAuthConcurrency(s.cfg, account),
 						Timeout:        cfg.StickySessionWaitTimeout,
 						MaxWaiting:     cfg.StickySessionMaxWaiting,
 					})
@@ -233,7 +233,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 			return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
 				AccountID:      account.ID,
-				MaxConcurrency: account.Concurrency,
+				MaxConcurrency: effectiveClaudeOAuthConcurrency(s.cfg, account),
 				Timeout:        cfg.FallbackWaitTimeout,
 				MaxWaiting:     cfg.FallbackMaxWaiting,
 			})
@@ -261,7 +261,13 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	for i := range accounts {
 		accountByID[accounts[i].ID] = &accounts[i]
 	}
+	pinnedClaudeOwnerID := PinnedClaudeOwnerAccountIDFromContext(ctx)
 	isExcluded := func(accountID int64) bool {
+		if pinnedClaudeOwnerID > 0 && accountID != pinnedClaudeOwnerID {
+			// Strictly pin the conversation to its owning Claude OAuth account across
+			// ALL account types (including API key / Bedrock / Antigravity in mixed pools).
+			return true
+		}
 		if excludedIDs == nil {
 			return false
 		}
@@ -392,7 +398,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						rpmPass := gatePass && s.isAccountSchedulableForRPM(ctx, stickyAccount, true)
 
 						if rpmPass { // 粘性会话窗口费用+RPM 检查
-							result, err := s.tryAcquireAccountSlot(ctx, stickyAccountID, stickyAccount.Concurrency)
+							result, err := s.tryAcquireAccountSlot(ctx, stickyAccountID, effectiveClaudeOAuthConcurrency(s.cfg, stickyAccount))
 							if err == nil && result.Acquired {
 								// 会话数量限制检查
 								if !s.checkAndRegisterSession(ctx, stickyAccount, sessionHash) {
@@ -425,7 +431,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 										// 直接返回会导致后续转发缺少凭证而鉴权失败。
 										return s.newSelectionResult(ctx, groupID, stickyAccount, false, nil, &AccountWaitPlan{
 											AccountID:      stickyAccountID,
-											MaxConcurrency: stickyAccount.Concurrency,
+											MaxConcurrency: effectiveClaudeOAuthConcurrency(s.cfg, stickyAccount),
 											Timeout:        cfg.StickySessionWaitTimeout,
 											MaxWaiting:     cfg.StickySessionMaxWaiting,
 										})
@@ -464,7 +470,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			for _, acc := range routingCandidates {
 				routingLoads = append(routingLoads, AccountWithConcurrency{
 					ID:             acc.ID,
-					MaxConcurrency: acc.EffectiveLoadFactor(),
+					MaxConcurrency: effectiveClaudeOAuthLoadFactor(s.cfg, acc),
 				})
 			}
 			routingLoadMap, _ := s.concurrencyService.GetAccountsLoadBatch(ctx, routingLoads)
@@ -506,7 +512,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 
 				// 4. 尝试获取槽位
 				for _, item := range routingAvailable {
-					result, err := s.tryAcquireAccountSlot(ctx, item.account.ID, item.account.Concurrency)
+					result, err := s.tryAcquireAccountSlot(ctx, item.account.ID, effectiveClaudeOAuthConcurrency(s.cfg, item.account))
 					if err == nil && result.Acquired {
 						// 会话数量限制检查
 						if !s.checkAndRegisterSession(ctx, item.account, sessionHash) {
@@ -534,7 +540,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					}
 					return s.newSelectionResult(ctx, groupID, item.account, false, nil, &AccountWaitPlan{
 						AccountID:      item.account.ID,
-						MaxConcurrency: item.account.Concurrency,
+						MaxConcurrency: effectiveClaudeOAuthConcurrency(s.cfg, item.account),
 						Timeout:        cfg.StickySessionWaitTimeout,
 						MaxWaiting:     cfg.StickySessionMaxWaiting,
 					})
@@ -592,7 +598,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				)
 
 				if !clearSticky && platformOK && profitOK && modelSupported && channelOK && modelSchedulable && quotaOK && windowCostOK && rpmOK && schedulable {
-					result, err := s.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
+					result, err := s.tryAcquireAccountSlot(ctx, accountID, effectiveClaudeOAuthConcurrency(s.cfg, account))
 					if err == nil && result.Acquired {
 						// 会话数量限制检查
 						if !s.checkAndRegisterSession(ctx, account, sessionHash) {
@@ -633,7 +639,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 							)
 							return s.newSelectionResult(ctx, groupID, account, false, nil, &AccountWaitPlan{
 								AccountID:      accountID,
-								MaxConcurrency: account.Concurrency,
+								MaxConcurrency: effectiveClaudeOAuthConcurrency(s.cfg, account),
 								Timeout:        cfg.StickySessionWaitTimeout,
 								MaxWaiting:     cfg.StickySessionMaxWaiting,
 							})
@@ -735,7 +741,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	for _, acc := range candidates {
 		accountLoads = append(accountLoads, AccountWithConcurrency{
 			ID:             acc.ID,
-			MaxConcurrency: acc.EffectiveLoadFactor(),
+			MaxConcurrency: effectiveClaudeOAuthLoadFactor(s.cfg, acc),
 		})
 	}
 
@@ -777,7 +783,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				break
 			}
 
-			result, err := s.tryAcquireAccountSlot(ctx, selected.account.ID, selected.account.Concurrency)
+			result, err := s.tryAcquireAccountSlot(ctx, selected.account.ID, effectiveClaudeOAuthConcurrency(s.cfg, selected.account))
 			if err == nil && result.Acquired {
 				// 会话数量限制检查
 				if !s.checkAndRegisterSession(ctx, selected.account, sessionHash) {
@@ -811,7 +817,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		}
 		return s.newSelectionResult(ctx, groupID, acc, false, nil, &AccountWaitPlan{
 			AccountID:      acc.ID,
-			MaxConcurrency: acc.Concurrency,
+			MaxConcurrency: effectiveClaudeOAuthConcurrency(s.cfg, acc),
 			Timeout:        cfg.FallbackWaitTimeout,
 			MaxWaiting:     cfg.FallbackMaxWaiting,
 		})
@@ -824,7 +830,7 @@ func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates
 	sortAccountsByPriorityAndLastUsed(ordered, preferOAuth)
 
 	for _, acc := range ordered {
-		result, err := s.tryAcquireAccountSlot(ctx, acc.ID, acc.Concurrency)
+		result, err := s.tryAcquireAccountSlot(ctx, acc.ID, effectiveClaudeOAuthConcurrency(s.cfg, acc))
 		if err == nil && result.Acquired {
 			// 会话数量限制检查
 			if !s.checkAndRegisterSession(ctx, acc, sessionHash) {
@@ -1321,6 +1327,9 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 	if account == nil {
 		return false
 	}
+	if IsClaudeAccountRuntimeBlocked(account.ID, time.Now()) {
+		return false
+	}
 	if isClaudeOAuthBlockedByStrictProxy(s.cfg, account, time.Now()) {
 		return false
 	}
@@ -1561,7 +1570,7 @@ func (s *GatewayService) withRPMPrefetch(ctx context.Context, accounts []Account
 
 	var ids []int64
 	for i := range accounts {
-		if accounts[i].IsAnthropicOAuthOrSetupToken() && accounts[i].GetBaseRPM() > 0 {
+		if accounts[i].IsAnthropicOAuthOrSetupToken() && effectiveClaudeOAuthBaseRPM(s.cfg, &accounts[i]) > 0 {
 			ids = append(ids, accounts[i].ID)
 		}
 	}
@@ -1582,7 +1591,7 @@ func (s *GatewayService) isAccountSchedulableForRPM(ctx context.Context, account
 	if !account.IsAnthropicOAuthOrSetupToken() {
 		return true
 	}
-	baseRPM := account.GetBaseRPM()
+	baseRPM := effectiveClaudeOAuthBaseRPM(s.cfg, account)
 	if baseRPM <= 0 {
 		return true
 	}
@@ -1598,16 +1607,19 @@ func (s *GatewayService) isAccountSchedulableForRPM(ctx context.Context, account
 		// 失败开放：GetRPM 错误时允许调度
 	}
 
-	schedulability := account.CheckRPMSchedulability(currentRPM)
-	switch schedulability {
-	case WindowCostSchedulable:
+	// Evaluate RPM schedulability directly against effective baseRPM (which may come
+	// from runtime anti-ban limits even when account.Extra["base_rpm"] is unset/0).
+	if currentRPM < baseRPM {
 		return true
-	case WindowCostStickyOnly:
-		return isSticky
-	case WindowCostNotSchedulable:
-		return false
 	}
-	return true
+	if account.GetRPMStrategy() == "sticky_exempt" {
+		return isSticky
+	}
+	buffer := account.GetRPMStickyBuffer()
+	if currentRPM < baseRPM+buffer {
+		return isSticky
+	}
+	return false
 }
 
 // IncrementAccountRPM increments the RPM counter for the given account.
@@ -1632,7 +1644,13 @@ func (s *GatewayService) checkAndRegisterSession(ctx context.Context, account *A
 		return true
 	}
 
-	maxSessions := account.GetMaxSessions()
+	// Hourly new-session rate cap (human pacing): avoid opening bursts of brand-new
+	// sessions on a single Claude OAuth account within 1 hour.
+	if !defaultClaudeHumanPacer.CanAcceptNewSession(s.cfg, account, sessionID) {
+		return false
+	}
+
+	maxSessions := effectiveClaudeOAuthMaxSessions(s.cfg, account)
 	if maxSessions <= 0 || sessionID == "" {
 		return true // 未启用会话限制或无会话ID
 	}
@@ -1663,7 +1681,7 @@ func (s *GatewayService) ReleaseAccountSession(ctx context.Context, account *Acc
 	if !account.IsAnthropicOAuthOrSetupToken() {
 		return
 	}
-	if account.GetMaxSessions() <= 0 {
+	if effectiveClaudeOAuthMaxSessions(s.cfg, account) <= 0 {
 		return
 	}
 	if err := s.sessionLimitCache.UnregisterSession(ctx, account.ID, sessionID); err != nil {
@@ -2053,6 +2071,17 @@ func shuffleWithinPriority(accounts []*Account) {
 }
 
 // selectAccountForModelWithPlatform 选择单平台账户（完全隔离）
+func isAccountExcludedWithPin(ctx context.Context, excludedIDs map[int64]struct{}, accountID int64) bool {
+	if pinnedID := PinnedClaudeOwnerAccountIDFromContext(ctx); pinnedID > 0 && accountID != pinnedID {
+		return true
+	}
+	if excludedIDs == nil {
+		return false
+	}
+	_, excluded := excludedIDs[accountID]
+	return excluded
+}
+
 func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, platform string) (*Account, error) {
 	preferOAuth := platform == PlatformGemini
 	routingAccountIDs := s.routingAccountIDsForRequest(ctx, groupID, requestedModel, platform)
@@ -2078,7 +2107,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 		if sessionHash != "" && s.cache != nil {
 			accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 			if err == nil && accountID > 0 && containsInt64(routingAccountIDs, accountID) {
-				if _, excluded := excludedIDs[accountID]; !excluded {
+				if !isAccountExcludedWithPin(ctx, excludedIDs, accountID) {
 					account, err := s.getSchedulableAccount(ctx, accountID)
 					// 检查账号分组归属和平台匹配（确保粘性会话不会跨分组或跨平台）
 					if err == nil {
@@ -2126,7 +2155,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 			if _, ok := routingSet[acc.ID]; !ok {
 				continue
 			}
-			if _, excluded := excludedIDs[acc.ID]; excluded {
+			if isAccountExcludedWithPin(ctx, excludedIDs, acc.ID) {
 				continue
 			}
 			// Scheduler snapshots can be temporarily stale; re-check schedulability here to
@@ -2200,7 +2229,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 	if sessionHash != "" && s.cache != nil {
 		accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 		if err == nil && accountID > 0 {
-			if _, excluded := excludedIDs[accountID]; !excluded {
+			if !isAccountExcludedWithPin(ctx, excludedIDs, accountID) {
 				account, err := s.getSchedulableAccount(ctx, accountID)
 				// 检查账号分组归属和平台匹配（确保粘性会话不会跨分组或跨平台）
 				if err == nil {
@@ -2240,7 +2269,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 	var selected *Account
 	for i := range accounts {
 		acc := &accounts[i]
-		if _, excluded := excludedIDs[acc.ID]; excluded {
+		if isAccountExcludedWithPin(ctx, excludedIDs, acc.ID) {
 			continue
 		}
 		// Scheduler snapshots can be temporarily stale; re-check schedulability here to
@@ -2342,7 +2371,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 		if sessionHash != "" && s.cache != nil {
 			accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 			if err == nil && accountID > 0 && containsInt64(routingAccountIDs, accountID) {
-				if _, excluded := excludedIDs[accountID]; !excluded {
+				if !isAccountExcludedWithPin(ctx, excludedIDs, accountID) {
 					account, err := s.getSchedulableAccount(ctx, accountID)
 					// 检查账号分组归属和有效性：原生平台直接匹配，antigravity 需要启用混合调度
 					if err == nil {
@@ -2388,7 +2417,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 			if _, ok := routingSet[acc.ID]; !ok {
 				continue
 			}
-			if _, excluded := excludedIDs[acc.ID]; excluded {
+			if isAccountExcludedWithPin(ctx, excludedIDs, acc.ID) {
 				continue
 			}
 			// Scheduler snapshots can be temporarily stale; re-check schedulability here to
@@ -2466,7 +2495,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 	if sessionHash != "" && s.cache != nil {
 		accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 		if err == nil && accountID > 0 {
-			if _, excluded := excludedIDs[accountID]; !excluded {
+			if !isAccountExcludedWithPin(ctx, excludedIDs, accountID) {
 				account, err := s.getSchedulableAccount(ctx, accountID)
 				// 检查账号分组归属和有效性：原生平台直接匹配，antigravity 需要启用混合调度
 				if err == nil {
@@ -2503,7 +2532,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 	var selected *Account
 	for i := range accounts {
 		acc := &accounts[i]
-		if _, excluded := excludedIDs[acc.ID]; excluded {
+		if isAccountExcludedWithPin(ctx, excludedIDs, acc.ID) {
 			continue
 		}
 		// Scheduler snapshots can be temporarily stale; re-check schedulability here to

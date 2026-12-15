@@ -1366,7 +1366,15 @@ func (s *GatewayService) shouldInjectAnthropicCacheTTL1h(ctx context.Context, ac
 // scoped to Anthropic OAuth/SetupToken accounts only; API-Key accounts and
 // non-Anthropic platforms bypass this step entirely.
 func (s *GatewayService) shouldNormalizeClientDateline(ctx context.Context, account *Account) bool {
-	if account == nil || !account.IsAnthropicOAuthOrSetupToken() || s == nil || s.settingService == nil {
+	if account == nil || !account.IsAnthropicOAuthOrSetupToken() {
+		return false
+	}
+	// Always scrub steganographic dateline fingerprints when strict local-cache guard
+	// or persistent identity anti-ban mode is active.
+	if IsClaudeOAuthStrictLocalCacheGuardEnabled() || IsClaudeOAuthPersistentIdentityEnabled() {
+		return true
+	}
+	if s == nil || s.settingService == nil {
 		return false
 	}
 	return s.settingService.IsClientDatelineNormalizationEnabled(ctx)

@@ -51,18 +51,18 @@ func (s *claudeUsageService) FetchUsageWithOptions(ctx context.Context, opts *se
 		return nil, fmt.Errorf("create request failed: %w", err)
 	}
 
-	// 设置请求头（与抓包一致，但不设置 Accept-Encoding，让 Go 自动处理压缩）
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+opts.AccessToken)
-	req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	// 设置请求头（保留真实 wire casing，避免 Go Header.Set 规范化大小写）
+	req.Header["Accept"] = []string{"application/json, text/plain, */*"}
+	req.Header["content-type"] = []string{"application/json"}
+	req.Header["authorization"] = []string{"Bearer " + opts.AccessToken}
+	req.Header["anthropic-beta"] = []string{"oauth-2025-04-20"}
 
 	// 设置 User-Agent（优先使用缓存/持久化 Fingerprint，否则使用最新官方 CLI UA，避免暴露旧版 claude-code/2.1.7）
 	userAgent := claude.DefaultUserAgent()
 	if opts.Fingerprint != nil && opts.Fingerprint.UserAgent != "" {
 		userAgent = opts.Fingerprint.UserAgent
 	}
-	req.Header.Set("User-Agent", userAgent)
+	req.Header["User-Agent"] = []string{userAgent}
 
 	var resp *http.Response
 

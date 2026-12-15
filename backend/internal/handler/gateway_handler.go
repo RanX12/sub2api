@@ -305,11 +305,20 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
-	// [DEBUG-STICKY] 打印会话 hash 生成结果
-	reqLog.Info("sticky.session_hash_generated",
+	// [DEBUG-STICKY] 打印会话 hash 生成结果（不打印原始 metadata.user_id，防止日志泄露设备/账号标识）
+	reqLog.Debug("sticky.session_hash_generated",
 		zap.String("session_hash", sessionHash),
-		zap.String("metadata_user_id_raw", parsedReq.MetadataUserID),
 	)
+
+	// Claude 跨账号历史防混流：若当前请求携带的 session_id / thinking 签名 / 历史锚点已归属于
+	// 某 Claude OAuth 账号，则将本次调度严格锁定至该账号，绝不落入其他 Claude OAuth 账号。
+	if pinnedOwnerID, pinSource := h.gatewayService.ResolveClaudePinnedOwner(c.Request.Context(), c.Request.Header, body); pinnedOwnerID > 0 {
+		reqLog.Info("claude.history_pinned_owner",
+			zap.Int64("owner_account_id", pinnedOwnerID),
+			zap.String("pin_source", pinSource),
+		)
+		c.Request = c.Request.WithContext(service.WithPinnedClaudeOwnerAccountID(c.Request.Context(), pinnedOwnerID))
+	}
 
 	// 获取平台：优先使用强制平台（/antigravity 路由），其次使用 composite 解析出的目标平台，否则使用分组平台
 	platform := ""
@@ -577,7 +586,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// RPM 计数递增（Forward 成功后）
 			// 注意：TOCTOU 竞态是已知且可接受的设计权衡，与 WindowCost 一致的 soft-limit 模式。
 			// 在高并发下可能短暂超出 RPM 限制，但不会导致请求失败。
-			if account.IsAnthropicOAuthOrSetupToken() && account.GetBaseRPM() > 0 {
+			if account.IsAnthropicOAuthOrSetupToken() && (account.GetBaseRPM() > 0 || (h.cfg != nil && h.cfg.Gateway.ClaudeOAuthEnforceRuntimeLimits && h.cfg.Gateway.ClaudeOAuthDefaultBaseRPM > 0)) {
 				if err := h.gatewayService.IncrementAccountRPM(c.Request.Context(), account.ID); err != nil {
 					reqLog.Warn("gateway.rpm_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				}
@@ -1273,12 +1282,32 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
 					return
 				}
+				var antiBanBlockErr *service.ClaudeAntiBanBlockError
+				if errors.As(err, &antiBanBlockErr) {
+					// Hard anti-ban block (cross-account history / uncleaned local cache):
+					// NEVER failover onto another Claude OAuth account! Return clear error directly.
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+					delete(sessionSlotAccounts, account.ID)
+					h.handleStreamingAwareError(c, antiBanBlockErr.StatusCode, antiBanBlockErr.ErrorType, antiBanBlockErr.Message, streamStarted)
+					return
+				}
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
 					if c.Writer.Size() != writerSizeBeforeForward {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
+					}
+					// Claude 跨账号历史保护：若本次请求已携带多轮 assistant 历史或已归属于当前 Claude OAuth
+					// 账号，发生上游错误时绝不允许 failover 到另一个 Claude OAuth 账号重放历史。
+					if account.IsAnthropicOAuthOrSetupToken() && h.cfg != nil && h.cfg.Gateway.ClaudeOAuthBlockCrossAccountHistory {
+						incomingArt := service.ExtractIncomingArtifacts(c.Request.Header, body)
+						if incomingArt.HasAssistantHistory || service.PinnedClaudeOwnerAccountIDFromContext(c.Request.Context()) == account.ID {
+							h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+							delete(sessionSlotAccounts, account.ID)
+							h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
+							return
+						}
 					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
@@ -1333,7 +1362,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			// RPM 计数递增（Forward 成功后）
 			// 注意：TOCTOU 竞态是已知且可接受的设计权衡，与 WindowCost 一致的 soft-limit 模式。
 			// 在高并发下可能短暂超出 RPM 限制，但不会导致请求失败。
-			if account.IsAnthropicOAuthOrSetupToken() && account.GetBaseRPM() > 0 {
+			if account.IsAnthropicOAuthOrSetupToken() && (account.GetBaseRPM() > 0 || (h.cfg != nil && h.cfg.Gateway.ClaudeOAuthEnforceRuntimeLimits && h.cfg.Gateway.ClaudeOAuthDefaultBaseRPM > 0)) {
 				if err := h.gatewayService.IncrementAccountRPM(c.Request.Context(), account.ID); err != nil {
 					reqLog.Warn("gateway.rpm_increment_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 				}

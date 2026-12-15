@@ -162,6 +162,9 @@ func ProvideClaudeTokenProvider(
 	executor := NewClaudeTokenRefresher(oauthService)
 	p.SetRefreshAPI(refreshAPI, executor)
 	p.SetRefreshPolicy(ClaudeProviderRefreshPolicy())
+	if oauthService != nil {
+		oauthService.SetRefreshCoordinator(refreshAPI, executor)
+	}
 	return p
 }
 

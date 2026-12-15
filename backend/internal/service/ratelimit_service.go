@@ -108,6 +108,7 @@ func NewRateLimitService(accountRepo AccountRepository, usageRepo UsageLogReposi
 		usageCache:         make(map[int64]*geminiUsageCacheEntry),
 	}
 	svc.claudeRiskGuard = NewClaudeRiskGuard(cfg, accountRepo, nil)
+	svc.claudeRiskGuard.SetTempUnschedCache(tempUnschedCache)
 	return svc
 }
 
@@ -546,6 +547,20 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 						authAccount.Extra[k] = v
 					}
 					slog.Info("antigravity_401_force_refresh_marked", "account_id", authAccount.ID)
+				}
+			}
+			// Claude OAuth mid-validity 401 detection: if expires_at is still >30m in the future,
+			// an unexpected 401 strongly signals token revocation or refresh-token conflict from an
+			// uncleaned local ~/.claude/.credentials.json racing against sub2api on another IP.
+			if authAccount.Platform == PlatformAnthropic && authAccount.IsAnthropicOAuthOrSetupToken() &&
+				s.claudeRiskGuard != nil && s.claudeRiskGuard.isEnabled() {
+				if expiresAt := authAccount.GetCredentialAsTime("expires_at"); expiresAt != nil && time.Until(*expiresAt) > 30*time.Minute {
+					detail := fmt.Sprintf("mid-validity 401 with %dm remaining (possible uncleaned local ~/.claude/.credentials.json conflict): %s",
+						int(time.Until(*expiresAt).Minutes()), upstreamMsg)
+					if s.claudeRiskGuard.RecordSignal(ctx, authAccount, claudeRiskSignalTokenConflict, detail) {
+						shouldDisable = true
+						break
+					}
 				}
 			}
 			cooldownMinutes := s.cfg.RateLimit.OAuth401CooldownMinutes
@@ -2349,6 +2364,53 @@ func (s *RateLimitService) ResetOpenAI403Counter(ctx context.Context, accountID 
 	}
 }
 
+type riskGuardAwareTempUnschedRepo interface {
+	ClearTempUnschedulableIfNotRiskGuard(ctx context.Context, id int64) (bool, error)
+}
+
+func (s *RateLimitService) clearRateLimitPreservingRiskGuard(ctx context.Context, accountID int64) error {
+	if err := s.accountRepo.ClearRateLimit(ctx, accountID); err != nil {
+		return err
+	}
+	if err := s.accountRepo.ClearAntigravityQuotaScopes(ctx, accountID); err != nil {
+		return err
+	}
+	if err := s.accountRepo.ClearModelRateLimits(ctx, accountID); err != nil {
+		return err
+	}
+	if IsClaudeAccountRuntimeBlocked(accountID, time.Now()) {
+		return nil
+	}
+	if guardedRepo, ok := s.accountRepo.(riskGuardAwareTempUnschedRepo); ok {
+		cleared, err := guardedRepo.ClearTempUnschedulableIfNotRiskGuard(ctx, accountID)
+		if err != nil {
+			return err
+		}
+		if !cleared {
+			slog.Info("recover_account_state_preserved_concurrent_risk_cooldown", "account_id", accountID)
+			return nil
+		}
+	} else {
+		// Fallback for non-SQL/mock repositories: re-check current DB state right before clearing.
+		if fresh, err := s.accountRepo.GetByID(ctx, accountID); err == nil && fresh != nil &&
+			fresh.TempUnschedulableUntil != nil && time.Now().Before(*fresh.TempUnschedulableUntil) &&
+			IsRiskGuardCooldownReason(fresh.TempUnschedulableReason) {
+			return nil
+		}
+		if err := s.accountRepo.ClearTempUnschedulable(ctx, accountID); err != nil {
+			return err
+		}
+	}
+	if s.tempUnschedCache != nil && !IsClaudeAccountRuntimeBlocked(accountID, time.Now()) {
+		if err := s.tempUnschedCache.DeleteTempUnsched(ctx, accountID); err != nil {
+			slog.Warn("temp_unsched_cache_delete_failed", "account_id", accountID, "error", err)
+		}
+	}
+	s.ResetOpenAI403Counter(ctx, accountID)
+	s.notifyAccountSchedulingBlockCleared(accountID)
+	return nil
+}
+
 // RecoverAccountState 按需恢复账号的可恢复运行时状态。
 func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID int64, options AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error) {
 	account, err := s.accountRepo.GetByID(ctx, accountID)
@@ -2357,6 +2419,14 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 	}
 
 	result := &SuccessfulTestRecoveryResult{}
+	if IsClaudeAccountRuntimeBlocked(accountID, time.Now()) ||
+		(account.TempUnschedulableUntil != nil && time.Now().Before(*account.TempUnschedulableUntil) &&
+			IsRiskGuardCooldownReason(account.TempUnschedulableReason)) {
+		slog.Info("recover_account_state_skipped_active_risk_cooldown",
+			"account_id", accountID,
+			"reason", account.TempUnschedulableReason)
+		return result, nil
+	}
 	if account.Status == StatusError {
 		if err := s.accountRepo.ClearError(ctx, accountID); err != nil {
 			return nil, err
@@ -2370,7 +2440,7 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 	}
 
 	if hasRecoverableRuntimeState(account) {
-		if err := s.ClearRateLimit(ctx, accountID); err != nil {
+		if err := s.clearRateLimitPreservingRiskGuard(ctx, accountID); err != nil {
 			return nil, err
 		}
 		result.ClearedRateLimit = true
@@ -2404,6 +2474,7 @@ func (s *RateLimitService) ClearTempUnschedulable(ctx context.Context, accountID
 	if err := s.accountRepo.ClearModelRateLimits(ctx, accountID); err != nil {
 		slog.Warn("clear_model_rate_limits_on_temp_unsched_reset_failed", "account_id", accountID, "error", err)
 	}
+	ClearClaudeAccountRuntimeBlock(accountID)
 	s.notifyAccountSchedulingBlockCleared(accountID)
 	return nil
 }
