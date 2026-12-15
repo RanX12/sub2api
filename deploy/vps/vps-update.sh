@@ -130,7 +130,7 @@ fi
 install -o root -g root -m 755 "${TMP_DIR}/sub2api" "${TARGET_BIN}.new"
 mv -f "${TARGET_BIN}.new" "${TARGET_BIN}"
 
-if systemctl list-unit-files | grep -q "^${SERVICE_NAME}\.service"; then
+if systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1; then
   echo "[INFO] Restarting ${SERVICE_NAME}.service..."
   HEALTHY=0
   if systemctl restart "${SERVICE_NAME}"; then
