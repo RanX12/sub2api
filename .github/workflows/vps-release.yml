@@ -174,3 +174,54 @@ jobs:
                 --notes "${NOTES}"
             fi
           fi
+
+      - name: Deploy to VPS
+        if: ${{ steps.meta.outputs.is_rolling == 'true' }}
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_HOST_KEY: ${{ secrets.VPS_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${VPS_HOST}" || -z "${VPS_SSH_KEY}" ]]; then
+            echo "[INFO] VPS_HOST or VPS_SSH_KEY secret is not configured; skipping automatic VPS deploy."
+            exit 0
+          fi
+
+          VPS_USER="${VPS_USER:-root}"
+          VPS_PORT="${VPS_PORT:-22}"
+
+          install -d -m 700 "$HOME/.ssh"
+          KEY_FILE="$HOME/.ssh/vps_deploy_key"
+          KNOWN_HOSTS="$HOME/.ssh/known_hosts"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+
+          printf '%s\n' "${VPS_SSH_KEY}" > "${KEY_FILE}"
+          chmod 600 "${KEY_FILE}"
+
+          SSH_OPTS=(
+            -i "${KEY_FILE}"
+            -p "${VPS_PORT}"
+            -o BatchMode=yes
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=15
+            -o ServerAliveCountMax=4
+          )
+          if [[ -n "${VPS_SSH_HOST_KEY}" ]]; then
+            printf '%s\n' "${VPS_SSH_HOST_KEY}" > "${KNOWN_HOSTS}"
+            chmod 600 "${KNOWN_HOSTS}"
+            SSH_OPTS+=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="${KNOWN_HOSTS}")
+          else
+            SSH_OPTS+=(-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="${KNOWN_HOSTS}")
+          fi
+
+          # Allow a brief window for GitHub Release asset URLs to propagate, then trigger
+          # the VPS forced-command deploy key (runs /opt/sub2api/vps-update.sh).
+          sleep 3
+          if ! ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" "vps-update"; then
+            echo "[WARN] First VPS update attempt failed, retrying in 10s..."
+            sleep 10
+            ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" "vps-update"
+          fi
