@@ -2,7 +2,149 @@ package service
 
 import (
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+func isInvisibleKeywordRune(r rune) bool {
+	switch {
+	case r == '\u00AD', r == '\u034F', r == '\u061C', r == '\u180E', r == '\uFEFF':
+		return true
+	case r >= '\u200B' && r <= '\u200F':
+		return true
+	case r >= '\u202A' && r <= '\u202E':
+		return true
+	case r >= '\u2060' && r <= '\u2064':
+		return true
+	case r >= '\u2066' && r <= '\u206F':
+		return true
+	default:
+		return false
+	}
+}
+
+// normalizeKeywordMatchText folds case, converts full-width ASCII/spaces to
+// half-width, and strips zero-width/bidi/soft-hyphen obfuscation runes so
+// simple evasion tricks cannot bypass local keyword blocking.
+func normalizeKeywordMatchText(text string) string {
+	if text == "" {
+		return ""
+	}
+	asciiOnly := true
+	hasUpper := false
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if b >= utf8.RuneSelf {
+			asciiOnly = false
+			break
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if asciiOnly {
+		if !hasUpper {
+			return text
+		}
+		return strings.ToLower(text)
+	}
+
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		if isInvisibleKeywordRune(r) {
+			continue
+		}
+		switch {
+		case r == '\u3000':
+			b.WriteByte(' ')
+		case r >= '\uFF01' && r <= '\uFF5E':
+			r -= 0xFEE0
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			b.WriteRune(r)
+		default:
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
+
+// keywordMatchExcerpt returns an excerpt of at most maxRunes runes that keeps
+// the matched keyword visible even when it appears deep inside a long prompt.
+func keywordMatchExcerpt(text, keyword string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	origRunes := []rune(text)
+	if len(origRunes) <= maxRunes {
+		return text
+	}
+	normKW := normalizeKeywordMatchText(keyword)
+	if normKW == "" {
+		return trimRunes(text, maxRunes)
+	}
+
+	var normBuilder strings.Builder
+	normBuilder.Grow(len(text))
+	normByteToOrigRune := make([]int, 0, len(text))
+	for idx, r := range origRunes {
+		if isInvisibleKeywordRune(r) {
+			continue
+		}
+		var mapped rune
+		switch {
+		case r == '\u3000':
+			mapped = ' '
+		case r >= '\uFF01' && r <= '\uFF5E':
+			mapped = r - 0xFEE0
+			if mapped >= 'A' && mapped <= 'Z' {
+				mapped += 'a' - 'A'
+			}
+		default:
+			mapped = unicode.ToLower(r)
+		}
+		n := utf8.RuneLen(mapped)
+		normBuilder.WriteRune(mapped)
+		for k := 0; k < n; k++ {
+			normByteToOrigRune = append(normByteToOrigRune, idx)
+		}
+	}
+
+	matchByte := strings.Index(normBuilder.String(), normKW)
+	if matchByte < 0 || matchByte >= len(normByteToOrigRune) {
+		return trimRunes(text, maxRunes)
+	}
+	endByte := matchByte + len(normKW) - 1
+	if endByte >= len(normByteToOrigRune) {
+		endByte = len(normByteToOrigRune) - 1
+	}
+	matchStart := normByteToOrigRune[matchByte]
+	matchEnd := normByteToOrigRune[endByte] + 1
+	if matchEnd <= maxRunes {
+		return trimRunes(text, maxRunes)
+	}
+
+	matchLen := matchEnd - matchStart
+	if matchLen >= maxRunes {
+		return string(origRunes[matchStart : matchStart+maxRunes])
+	}
+	pad := (maxRunes - matchLen) / 2
+	start := matchStart - pad
+	if start < 0 {
+		start = 0
+	}
+	end := start + maxRunes
+	if end > len(origRunes) {
+		end = len(origRunes)
+		start = end - maxRunes
+		if start < 0 {
+			start = 0
+		}
+	}
+	return string(origRunes[start:end])
+}
 
 type contentModerationKeywordMatcher struct {
 	nodes           []contentModerationKeywordNode
@@ -39,11 +181,12 @@ func newContentModerationKeywordMatcher(keywords []string) *contentModerationKey
 	originalKeywords := append([]string(nil), keywords...)
 
 	for keywordIndex, keyword := range keywords {
-		if keyword == "" {
+		normalized := normalizeKeywordMatchText(keyword)
+		if normalized == "" {
 			continue
 		}
 		state := int32(0)
-		for _, label := range []byte(strings.ToLower(keyword)) {
+		for _, label := range []byte(normalized) {
 			next := contentModerationKeywordBuildTransition(buildNodes, buildEdges, state, label)
 			if next < 0 {
 				next = int32(len(buildNodes))
@@ -168,11 +311,14 @@ func (m *contentModerationKeywordMatcher) Match(text string) (string, bool) {
 	if m == nil || text == "" || len(m.nodes) == 0 || len(m.keywords) == 0 {
 		return "", false
 	}
-	lower := strings.ToLower(text)
+	normalized := normalizeKeywordMatchText(text)
+	if normalized == "" {
+		return "", false
+	}
 	state := int32(0)
 	bestKeyword := int32(-1)
-	for index := 0; index < len(lower); index++ {
-		label := lower[index]
+	for index := 0; index < len(normalized); index++ {
+		label := normalized[index]
 		for {
 			next := m.next(state, label)
 			if next != 0 {

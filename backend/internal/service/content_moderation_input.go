@@ -525,6 +525,81 @@ func (collector moderationTextCollector) addModerationText(parts *[]string, text
 	*parts = append(*parts, text)
 }
 
+// extractContentModerationSystemKeywordText extracts client-supplied system,
+// developer, and instructions prompts for local keyword matching only (never
+// sent to semantic moderation APIs). This closes the bypass where abusive
+// prompts are placed in system/instructions while sending a benign user turn.
+func extractContentModerationSystemKeywordText(protocol string, body []byte) string {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return ""
+	}
+	collector := moderationTextCollector{filterReminders: false}
+	var parts []string
+	switch protocol {
+	case ContentModerationProtocolAnthropicMessages:
+		collector.collectContentValue(gjson.GetBytes(body, "system"), &parts, nil)
+		collector.collectSystemRoleMessages(gjson.GetBytes(body, "messages"), &parts)
+	case ContentModerationProtocolOpenAIChat:
+		collector.collectSystemRoleMessages(gjson.GetBytes(body, "messages"), &parts)
+	case ContentModerationProtocolOpenAIResponses:
+		collector.collectContentValue(gjson.GetBytes(body, "instructions"), &parts, nil)
+		collector.collectSystemRoleMessages(gjson.GetBytes(body, "input"), &parts)
+	case ContentModerationProtocolGemini:
+		collector.collectGeminiSystemInstruction(gjson.GetBytes(body, "system_instruction"), &parts)
+		collector.collectGeminiSystemInstruction(gjson.GetBytes(body, "systemInstruction"), &parts)
+	case ContentModerationProtocolOpenAIImages, ContentModerationProtocolTypeSafeSystemOne:
+		return ""
+	default:
+		collector.collectContentValue(gjson.GetBytes(body, "instructions"), &parts, nil)
+		collector.collectContentValue(gjson.GetBytes(body, "system"), &parts, nil)
+		collector.collectGeminiSystemInstruction(gjson.GetBytes(body, "system_instruction"), &parts)
+		collector.collectGeminiSystemInstruction(gjson.GetBytes(body, "systemInstruction"), &parts)
+		collector.collectSystemRoleMessages(gjson.GetBytes(body, "messages"), &parts)
+		collector.collectSystemRoleMessages(gjson.GetBytes(body, "input"), &parts)
+	}
+	return normalizeContentModerationText(strings.Join(parts, "\n"))
+}
+
+func (collector moderationTextCollector) collectSystemRoleMessages(items gjson.Result, parts *[]string) {
+	if !items.IsArray() {
+		return
+	}
+	items.ForEach(func(_, item gjson.Result) bool {
+		role := strings.ToLower(strings.TrimSpace(item.Get("role").String()))
+		if role != "system" && role != "developer" {
+			return true
+		}
+		collector.collectContentValue(item.Get("content"), parts, nil)
+		if item.Get("type").String() == "input_text" || item.Get("text").Exists() {
+			collector.collectContentValue(item, parts, nil)
+		}
+		return true
+	})
+}
+
+func (collector moderationTextCollector) collectGeminiSystemInstruction(val gjson.Result, parts *[]string) {
+	switch {
+	case !val.Exists():
+		return
+	case val.Type == gjson.String:
+		collector.addModerationText(parts, val.String())
+	case val.IsObject():
+		if arr := val.Get("parts"); arr.IsArray() {
+			arr.ForEach(func(_, part gjson.Result) bool {
+				collector.addModerationText(parts, part.Get("text").String())
+				return true
+			})
+		} else if val.Get("text").Exists() {
+			collector.addModerationText(parts, val.Get("text").String())
+		}
+	case val.IsArray():
+		val.ForEach(func(_, item gjson.Result) bool {
+			collector.collectGeminiSystemInstruction(item, parts)
+			return true
+		})
+	}
+}
+
 func normalizeContentModerationText(text string) string {
 	return strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
 }

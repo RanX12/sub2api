@@ -179,3 +179,31 @@ sudo journalctl -u sub2api -n 80 --no-pager | grep -iE "admin|password|email"
    - **删除原机 OAuth 凭证**：`rm -f ~/.claude/.credentials.json`（及 macOS Keychain 中的 `Claude Code-credentials`），避免原机 CLI 与 Sub2API 同时刷新单次 `refresh_token` 触发双 IP 冲突；
    - **清理 `~/.claude.json` 中的 `oauthAccount` 字段**：仅保留 `{"hasCompletedOnboarding": true}`，避免旧个人账号的 `accountUuid` 随 `metadata.user_id` 泄漏；
    - **不要 `--resume` / `--continue` 切换前的旧会话**：旧 `~/.claude/projects/**/*.jsonl` 里的 `thinking.signature` / `redacted_thinking` / `tool_use.id` 归属于原账号，切到 Sub2API 后请直接执行 `/clear` 开启全新会话（服务端也会自动拦截误发的跨账号历史）。
+
+---
+
+## 八、内容合规风控配置（防涉黄 + 涉政轻量方案，适配 1 GiB VPS）
+
+针对 1 GiB RAM VPS 无法本机运行本地审核模型的特点，推荐采用 **OpenAI Moderation（免费查涉黄/暴力/图文）+ 内置 Aho-Corasick 关键词库（查涉政/硬词）+ 哈希预检 + 自动封号** 组合，全程零额外部署、几乎零额外内存占用：
+
+1. **开启风控总开关**：
+   - 进入管理后台 → **系统设置 → 风控中心** → 开启 **启用风控中心**（`risk_control_enabled`）。
+2. **配置内容审计（风控中心 → 内容审计）**：
+   - **启用内容审计**：开启
+   - **审计模式**：`前置阻断（pre_block）`（违规请求直接返回 403，不转发上游、不扣费）
+   - **审计引擎**：`OpenAI`（Base URL：`https://api.openai.com`，Model：`omni-moderation-latest`，OpenAI 官方 `/v1/moderations` 接口免费；如 VPS IP 需走代理访问 OpenAI，可指定一条独立代理）
+   - **API Key**：填入 1 个或多个 OpenAI API Key，点击测试确认连通
+   - **关键词策略**：选择 **关键词 + API 联合拦截（`keyword_and_api`）**
+     - 本地先做微秒级关键词匹配（二开版已加固：**自动忽略零宽/不可见字符与全角字母变形绕过**，并在用户回合同时扫描 `system` / `developer` / `instructions` / `systemInstruction` 防止通过系统提示词绕过）
+     - 未命中硬词再走 OpenAI Moderation 做语义与图片涉黄审查
+   - **关键词词库建议**：每行一个词，按涉政敏感词 + 涉黄硬词维护；**避免加入过短的通用英文子串**（例如 `sex` 会误伤代码里的 `parseXML`、`Essex` 等，英文建议用更明确的词如 `pornography`、`hentai`、`nsfw`、`onlyfans`）
+   - **分类阈值调优（涉黄从严）**：
+     - `sexual`：`0.45` ~ `0.55`（默认 `0.65`）
+     - `sexual/minors`：`0.30` ~ `0.50`（默认 `0.65`）
+     - 其余分类可保持默认，减少代码/安全讨论误报
+   - **1 GiB VPS 低内存与防滥用推荐参数**：
+     - 采样率：`100%`
+     - 记录未命中日志（`record_non_hits`）：**关闭**（避免写爆 PostgreSQL 与 1G 内存）
+     - 哈希预检（`pre_hash_check_enabled`）：**开启**（已命中违规内容二次发送直接本地秒拒）
+     - 自动封号（`auto_ban_enabled`）：**开启**，建议违规阈值 `3` ~ `5` 次、统计窗口 `720` 小时（30 天）；如需邮件提醒可开启 `email_on_hit`
+     - Worker 数量：`2`、队列容量：`1024`（足够小团队使用且低内存）

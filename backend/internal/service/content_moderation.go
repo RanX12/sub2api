@@ -996,8 +996,27 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 	)
 
 	if cfg.Mode == ContentModerationModePreBlock {
-		if keywordEnabled && keywordText != "" {
-			if keyword, hit := runtimeSnapshot.matchBlockedKeyword(keywordText); hit {
+		if keywordEnabled && (keywordText != "" || !content.IsEmpty()) {
+			matchedKeyword := ""
+			matchedText := ""
+			matchedSource := ""
+			if keywordText != "" {
+				if keyword, hit := runtimeSnapshot.matchBlockedKeyword(keywordText); hit {
+					matchedKeyword = keyword
+					matchedText = keywordText
+					matchedSource = "user"
+				}
+			}
+			if matchedKeyword == "" {
+				if systemKeywordText := extractContentModerationSystemKeywordText(input.Protocol, input.Body); systemKeywordText != "" {
+					if keyword, hit := runtimeSnapshot.matchBlockedKeyword(systemKeywordText); hit {
+						matchedKeyword = keyword
+						matchedText = systemKeywordText
+						matchedSource = "system"
+					}
+				}
+			}
+			if matchedKeyword != "" {
 				metricAction := ContentModerationActionKeywordBlock
 				if input.riskControlLogOnly {
 					metricAction = ContentModerationActionAllow
@@ -1010,11 +1029,13 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 					"endpoint", input.Endpoint,
 					"protocol", input.Protocol,
 					"keyword_blocking_mode", cfg.KeywordBlockingMode,
-					"keyword", keyword)
+					"keyword_source", matchedSource,
+					"keyword", matchedKeyword)
 				scores := map[string]float64{contentModerationKeywordCategory: 1.0}
-				log := s.buildLog(input, cfg, ContentModerationActionKeywordBlock, true, contentModerationKeywordCategory, 1.0, scores, keywordText, nil, nil, "")
-				log.MatchedKeyword = keyword
-				s.enqueueRecord(input, cfg, log, (ContentModerationInput{Text: keywordText}).Hash(), false, true)
+				excerpt := keywordMatchExcerpt(matchedText, matchedKeyword, maxModerationExcerptRunes)
+				log := s.buildLog(input, cfg, ContentModerationActionKeywordBlock, true, contentModerationKeywordCategory, 1.0, scores, excerpt, nil, nil, "")
+				log.MatchedKeyword = matchedKeyword
+				s.enqueueRecord(input, cfg, log, (ContentModerationInput{Text: matchedText}).Hash(), false, true)
 				return &ContentModerationDecision{
 					Allowed:         false,
 					Blocked:         true,
@@ -3142,7 +3163,10 @@ func normalizeBlockedKeywords(in []string) []string {
 			continue
 		}
 		kw = trimRunes(kw, maxContentModerationBlockedKeywordRunes)
-		key := strings.ToLower(kw)
+		key := normalizeKeywordMatchText(kw)
+		if key == "" {
+			continue
+		}
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -3239,12 +3263,16 @@ func matchBlockedKeyword(text string, keywords []string) (string, bool) {
 	if text == "" || len(keywords) == 0 {
 		return "", false
 	}
-	lower := strings.ToLower(text)
+	normalized := normalizeKeywordMatchText(text)
+	if normalized == "" {
+		return "", false
+	}
 	for _, kw := range keywords {
-		if kw == "" {
+		normKW := normalizeKeywordMatchText(kw)
+		if normKW == "" {
 			continue
 		}
-		if strings.Contains(lower, strings.ToLower(kw)) {
+		if strings.Contains(normalized, normKW) {
 			return kw, true
 		}
 	}
