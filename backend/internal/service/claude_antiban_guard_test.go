@@ -633,7 +633,7 @@ func TestClaudeOAuth_NormalizesAcceptLanguageAndStandaloneSessionHeader(t *testi
 	req, _, err := svc.buildUpstreamRequest(context.Background(), c, oauthAcc, probeBody, "tok", "oauth", "claude-haiku-4-5-20251001", false, false)
 	require.NoError(t, err)
 	require.Equal(t, "*", getHeaderRaw(req.Header, "accept-language"))
-	require.Equal(t, []string{"*"}, req.Header["accept-language"])
+	require.Equal(t, []string{"*"}, map[string][]string(req.Header)["accept-language"])
 	require.Empty(t, req.Header["Accept-Language"])
 	require.Equal(t, expectedSess, getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"))
 

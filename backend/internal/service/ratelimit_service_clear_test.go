@@ -66,6 +66,19 @@ func (r *rateLimitClearRepoStub) ClearTempUnschedulable(ctx context.Context, id 
 	return r.clearTempUnschedulableErr
 }
 
+func (r *rateLimitClearRepoStub) ClearTempUnschedulableIfNotRiskGuard(ctx context.Context, id int64) (bool, error) {
+	if r.getByIDAccount != nil &&
+		r.getByIDAccount.TempUnschedulableUntil != nil &&
+		time.Now().Before(*r.getByIDAccount.TempUnschedulableUntil) &&
+		IsRiskGuardCooldownReason(r.getByIDAccount.TempUnschedulableReason) {
+		return false, nil
+	}
+	if err := r.ClearTempUnschedulable(ctx, id); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 type tempUnschedCacheRecorder struct {
 	deletedIDs []int64
 	deleteErr  error

@@ -434,7 +434,7 @@ func extractMessageTextSummary(content gjson.Result, maxLen int) string {
 	var b strings.Builder
 	switch {
 	case content.Type == gjson.String:
-		b.WriteString(strings.TrimSpace(content.String()))
+		_, _ = b.WriteString(strings.TrimSpace(content.String()))
 	case content.IsArray():
 		content.ForEach(func(_, block gjson.Result) bool {
 			if b.Len() >= maxLen {
@@ -444,9 +444,9 @@ func extractMessageTextSummary(content gjson.Result, maxLen int) string {
 				t := strings.TrimSpace(block.Get("text").String())
 				if t != "" {
 					if b.Len() > 0 {
-						b.WriteByte('\n')
+						_ = b.WriteByte('\n')
 					}
-					b.WriteString(t)
+					_, _ = b.WriteString(t)
 				}
 			}
 			return true
@@ -463,7 +463,7 @@ func extractAssistantSummaryFromContent(content gjson.Result) string {
 	var b strings.Builder
 	switch {
 	case content.Type == gjson.String:
-		b.WriteString(strings.TrimSpace(content.String()))
+		_, _ = b.WriteString(strings.TrimSpace(content.String()))
 	case content.IsArray():
 		content.ForEach(func(_, block gjson.Result) bool {
 			if b.Len() >= 512 {
@@ -473,18 +473,18 @@ func extractAssistantSummaryFromContent(content gjson.Result) string {
 			case "text":
 				if t := strings.TrimSpace(block.Get("text").String()); t != "" {
 					if b.Len() > 0 {
-						b.WriteByte('|')
+						_ = b.WriteByte('|')
 					}
-					b.WriteString("t:")
-					b.WriteString(t)
+					_, _ = b.WriteString("t:")
+					_, _ = b.WriteString(t)
 				}
 			case "tool_use", "server_tool_use":
 				if id := strings.TrimSpace(block.Get("id").String()); id != "" {
 					if b.Len() > 0 {
-						b.WriteByte('|')
+						_ = b.WriteByte('|')
 					}
-					b.WriteString("u:")
-					b.WriteString(id)
+					_, _ = b.WriteString("u:")
+					_, _ = b.WriteString(id)
 				}
 			}
 			return true
@@ -930,7 +930,7 @@ func (c *ClaudeStreamArtifactCollector) ObserveEvent(event map[string]any) {
 			case "thinking":
 				if sig, _ := cb["signature"].(string); sig != "" {
 					b := c.ensureSigBuilder(idx)
-					b.WriteString(sig)
+					_, _ = b.WriteString(sig)
 				}
 			case "redacted_thinking":
 				if data, _ := cb["data"].(string); strings.TrimSpace(data) != "" {
@@ -957,18 +957,18 @@ func (c *ClaudeStreamArtifactCollector) ObserveEvent(event map[string]any) {
 			case "signature_delta":
 				if sig, _ := delta["signature"].(string); sig != "" {
 					b := c.ensureSigBuilder(idx)
-					b.WriteString(sig)
+					_, _ = b.WriteString(sig)
 				}
 			case "text_delta":
 				if t, _ := delta["text"].(string); t != "" && c.summaryBuilder.Len() < 512 {
 					if c.summaryBuilder.Len() == 0 {
-						c.summaryBuilder.WriteString("t:")
+						_, _ = c.summaryBuilder.WriteString("t:")
 					}
 					rem := 512 - c.summaryBuilder.Len()
 					if len(t) > rem {
 						t = t[:rem]
 					}
-					c.summaryBuilder.WriteString(t)
+					_, _ = c.summaryBuilder.WriteString(t)
 				}
 			}
 		}
@@ -989,13 +989,13 @@ func (c *ClaudeStreamArtifactCollector) appendSummary(part string) {
 		return
 	}
 	if c.summaryBuilder.Len() > 0 {
-		c.summaryBuilder.WriteByte('|')
+		_ = c.summaryBuilder.WriteByte('|')
 	}
 	rem := 512 - c.summaryBuilder.Len()
 	if len(part) > rem {
 		part = part[:rem]
 	}
-	c.summaryBuilder.WriteString(part)
+	_, _ = c.summaryBuilder.WriteString(part)
 }
 
 func (c *ClaudeStreamArtifactCollector) collectFileIDsFromValue(v any) {

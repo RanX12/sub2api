@@ -57,15 +57,15 @@ func normalizeKeywordMatchText(text string) string {
 		}
 		switch {
 		case r == '\u3000':
-			b.WriteByte(' ')
+			_ = b.WriteByte(' ')
 		case r >= '\uFF01' && r <= '\uFF5E':
 			r -= 0xFEE0
 			if r >= 'A' && r <= 'Z' {
 				r += 'a' - 'A'
 			}
-			b.WriteRune(r)
+			_, _ = b.WriteRune(r)
 		default:
-			b.WriteRune(unicode.ToLower(r))
+			_, _ = b.WriteRune(unicode.ToLower(r))
 		}
 	}
 	return b.String()
@@ -106,7 +106,7 @@ func keywordMatchExcerpt(text, keyword string, maxRunes int) string {
 			mapped = unicode.ToLower(r)
 		}
 		n := utf8.RuneLen(mapped)
-		normBuilder.WriteRune(mapped)
+		_, _ = normBuilder.WriteRune(mapped)
 		for k := 0; k < n; k++ {
 			normByteToOrigRune = append(normByteToOrigRune, idx)
 		}
